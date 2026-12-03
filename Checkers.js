@@ -1239,6 +1239,25 @@
     function updateTurnBoard() { if (panel) panel.update(); }
 
     let panel = null;
+    // FireRat's shared (i) info button (credits, setup guide, donate). Optional: if it doesn't
+    // load within a few seconds, the panel is built without it.
+    const GUIDE_URL = 'https://checkers.firer.at/';
+    const GAME_INFO_SRC = 'https://donate.firer.at/game-info.js';
+    let gameInfoPromise = null;
+    const loadGameInfo = () => {
+        gameInfoPromise = gameInfoPromise || new Promise((resolve) => {
+            if (window.FireGameInfo) return resolve(window.FireGameInfo);
+            const s = document.createElement('script');
+            s.src = GAME_INFO_SRC;
+            s.onload = () => resolve(window.FireGameInfo || null);
+            s.onerror = () => { console.log('No info button: game-info.js did not load'); resolve(null); };
+            setTimeout(() => resolve(window.FireGameInfo || null), 5000);
+            document.head.appendChild(s);
+        });
+        return gameInfoPromise;
+    };
+    loadGameInfo();
+
     // --- Game panel: turn, seats, Reset and Mute, seat locking, and switching off when far away ---
     // The same code is in each of the two-player board games (it started in Chess). It uses the
     // game's own `config`, `sounds`, `MUTE_KEY`, `headTracker` and `localUid`.
@@ -1458,6 +1477,20 @@
                 const header = await row({ marginBottom: '4px' });
                 await label(header, opts.title.toUpperCase(), { color: '#f0f0f0', fontSize: '26px', fontWeight: 'bold', marginRight: '10px' });
                 const status = await label(header, '', { color: '#ffcc00', fontSize: '24px', fontWeight: 'bold', textAlign: 'center', flexGrow: '1' });
+                // The (i) button at the end of the header.
+                const gameInfo = await loadGameInfo();
+                if (gameInfo) {
+                    try {
+                        const b = config.boardScale;
+                        const rootScale = Math.abs(Array.isArray(b) ? b[0] : (b && b.x)) || 1;
+                        await gameInfo.attach({
+                            panel, root: rootEl, header, anchor: obj,
+                            anchorScale: base * mul[0] * rootScale,
+                            mount: { parent: opts.root, position: Array.isArray(pos) ? pos : [pos.x, pos.y, pos.z], parentScale: rootScale },
+                            game: opts.title, guideUrl: GUIDE_URL
+                        });
+                    } catch (e) { console.log(opts.title + ': could not add the info button: ' + (e && e.message || e)); }
+                }
 
                 const seatsRow = await row({ marginTop: '6px', marginBottom: '6px' });
                 const seatBtns = {};

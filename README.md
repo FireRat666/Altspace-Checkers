@@ -14,6 +14,7 @@ To try it, open <https://checkers.firer.at> in Altspace or Banter.
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - Several independent boards in one world
 - Built-in pieces or GLB models
+- An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
 
 ## Add it to an Altspace world (snippet)
 

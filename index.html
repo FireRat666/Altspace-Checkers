@@ -100,6 +100,11 @@
       .fire-page pre.diagram { cursor: default; }
       .fire-page pre.diagram::before { content: none; }
       .fire-page footer { text-align: center; }
+      .fire-page .table-wrap { overflow-x: auto; margin-bottom: 1.25rem; }
+      .fire-page table.settings { width: 100%; border-collapse: collapse; font-size: 0.92rem; color: var(--text-secondary); }
+      .fire-page table.settings th, .fire-page table.settings td { text-align: left; vertical-align: top; padding: 0.5rem 0.6rem; border-bottom: 1px solid rgba(255,255,255,0.08); }
+      .fire-page table.settings th { color: var(--text-primary, #fff); }
+      .fire-page table.settings td:first-child code { white-space: nowrap; }
     </style>
     <!-- WEB PAGE HEAD END -->
     <style>
@@ -133,7 +138,7 @@
       <a href="https://firer.at/games.html" class="buttonG buttonss buttonActive">&larr; All games</a>
       <a href="https://firer.at/" class="buttonss buttonMain">FireR.at</a>
       <a href="https://github.com/FireRat666/Banter-Checkers" class="buttonW buttonss" target="_blank">GitHub</a>
-      <a href="https://ko-fi.com/FireRat666" class="buttonGY buttonss" target="_blank">Ko-fi</a>
+      <a href="https://firer.at/tip" class="buttonGY buttonss" target="_blank">Donate</a>
     </nav>
 
     <main>
@@ -170,7 +175,7 @@
               <span class="sub">It downloads the snippet and adds it to your world's <code>Assets/WebRoot/index.html</code> for you. After a moment the Inspector shows the title <strong>Checkers</strong> and a list of settings. If nothing happens, click <strong>Refresh from server</strong>.</span></li>
             <li><strong>Save the scene.</strong> Press <kbd>Ctrl</kbd> + <kbd>S</kbd> (Windows / Linux) or <kbd>Cmd</kbd> + <kbd>S</kbd> (Mac).
               <span class="sub">Do this every time you add or remove a snippet. Closing Unity without saving is the main way extra copies of the snippet end up in <code>index.html</code>.</span></li>
-            <li><strong>Place and configure it.</strong> Change the settings in the Inspector, or drag the gizmo handle in the Scene view to move it. All settings are listed on <a href="https://github.com/FireRat666/Banter-Checkers#settings" target="_blank">GitHub</a>.</li>
+            <li><strong>Place and configure it.</strong> Change the settings in the Inspector, or drag the gizmo handle in the Scene view to move it. Every setting is explained under <a href="#settings">Settings</a> below.</li>
             <li><strong>Upload your world</strong> the same way you always do, then join it in Altspace to play.</li>
           </ol>
           <div class="callout info">
@@ -232,19 +237,81 @@
           <p>Paste this into a Banter space's HTML, or into an Altspace world's <code>Assets/WebRoot/index.html</code> (outside the snippet section). Give each copy its own <code>instance</code> to have more than one game in a space.</p>
           <div class="code-header">Script tag</div>
           <pre><code>&lt;script src=&quot;https://checkers.firer.at/Checkers.js&quot; position=&quot;0 1.1 -2&quot; scale=&quot;1.5&quot; rotation=&quot;0 45 0&quot;&gt;&lt;/script&gt;</code></pre>
-          <p>All the settings are listed on <a href="https://github.com/FireRat666/Banter-Checkers#settings" target="_blank">GitHub</a>.</p>
+          <p>For more than one board in a space, give each one its own <code>instance</code>:</p>
+          <div class="code-header">Example</div>
+          <pre><code>&lt;script src=&quot;https://checkers.firer.at/Checkers.js&quot; instance=&quot;board1&quot; position=&quot;-2 1.1 -2&quot;&gt;&lt;/script&gt;
+&lt;script src=&quot;https://checkers.firer.at/Checkers.js&quot; instance=&quot;board2&quot; position=&quot;2 1.1 -2&quot;&gt;&lt;/script&gt;</code></pre>
+          <p>Settings can also go in the URL, as in older setups: <code>https://checkers.firer.at/Checkers.js?boardPosition=0+1.1+-2&amp;boardScale=0.8</code>.</p>
+          <p>Every setting is explained under <a href="#settings">Settings</a> below.</p>
           <p>A position of <code>0 0 0</code> means automatic: the UI panel sits just above the board. Any other value places it relative to the board.</p>
         </div>
       </section>
 
+      <section id="settings" class="info-block">
+        <h2>Settings</h2>
+        <p>All settings are optional. In a snippet use the hyphenated name; on a script tag either form works. An empty setting uses the default.</p>
+        <div class="table-wrap"><table class="settings">
+<thead><tr><th>Setting</th><th>Also accepted</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>instance</code></td><td></td><td>page URL</td><td>Sync id. Boards with the same id share one game. In a snippet, use <code>room</code> instead.</td></tr>
+<tr><td><code>boardPosition</code></td><td><code>position</code>, <code>board-position</code></td><td><code>0 1.1 -2</code></td><td>Board position (x y z).</td></tr>
+<tr><td><code>boardRotation</code></td><td><code>rotation</code>, <code>board-rotation</code></td><td><code>0 0 0</code></td><td>Board rotation in degrees (x y z).</td></tr>
+<tr><td><code>boardScale</code></td><td><code>scale</code>, <code>board-scale</code></td><td><code>1</code></td><td>Board scale: one number, or x y z.</td></tr>
+<tr><td><code>hideUI</code></td><td><code>hide-ui</code></td><td><code>false</code></td><td><code>true</code> hides the UI panel (turn, seats, Reset, Mute).</td></tr>
+<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code></td><td><code>0 0 0</code></td><td>Position of the UI panel, relative to the board. <code>0 0 0</code> puts it just above the board. The panel turns to face each player.</td></tr>
+<tr><td><code>scoreboardRotation</code></td><td><code>scoreboard-rotation</code></td><td><code>0 0 0</code></td><td>UI panel rotation.</td></tr>
+<tr><td><code>scoreboardScale</code></td><td><code>scoreboard-scale</code></td><td><code>1</code></td><td>UI panel size: <code>1</code> is normal, <code>2</code> twice as big. It also grows with the board's <code>scale</code>.</td></tr>
+<tr><td><code>turnCooldown</code></td><td><code>turn-cooldown</code></td><td><code>5</code></td><td>Seconds after a move before the same person can move for the other side, so a double click or an eager player can't take the opponent's turn. Playing both sides alone still works after the wait. <code>0</code> turns it off.</td></tr>
+<tr><td><code>lockTimeout</code></td><td><code>lock-timeout</code></td><td><code>90</code></td><td>Seconds a seated player can leave their turn untouched before anyone can take their seat. A seat also frees up when its player leaves the space. <code>0</code> turns the timeout off. Unclaimed sides can be moved by anyone.</td></tr>
+<tr><td><code>cullDistance</code></td><td><code>cull-distance</code></td><td><code>20</code></td><td>Metres from the board beyond which the game switches itself off for you (board, pieces and panel), and back on when you come within a metre less. Moves made meanwhile show up when you return. <code>0</code> keeps it always on.</td></tr>
+<tr><td><code>volume</code></td><td><code>sound-volume</code></td><td><code>0.4</code></td><td>Volume of the sound effects (moves, captures, wins, resets), from <code>0</code> to <code>1</code>, heard at full strength near the game. <code>0</code> turns them off.</td></tr>
+<tr><td><code>soundNear</code></td><td><code>sound-near</code></td><td><code>2.5</code></td><td>Distance in metres from the game within which the sounds play at full <code>sound-volume</code>.</td></tr>
+<tr><td><code>soundFar</code></td><td><code>sound-far</code></td><td><code>10</code></td><td>Distance in metres at which the sounds have faded out completely, so people elsewhere in the world aren't disturbed.</td></tr>
+<tr><td><code>hideBoard</code></td><td><code>hide-board</code></td><td><code>false</code></td><td><code>true</code> hides the board, e.g. to use your own.</td></tr>
+<tr><td><code>useCustomModels</code></td><td><code>use-custom-models</code></td><td><code>true</code></td><td>Uses the GLB models in <code>Models/</code> for the pieces. <code>false</code> uses built-in shapes instead.</td></tr>
+<tr><td><code>lit</code></td><td></td><td><code>true</code></td><td>Uses materials that react to scene lights. <code>false</code> uses unlit materials that ignore lighting.</td></tr>
+<tr><td><code>lighting</code></td><td></td><td><code>lit</code></td><td>Older form of <code>lit</code>: <code>lit</code> or <code>unlit</code>. <code>lit</code> wins if both are set.</td></tr>
+<tr><td><code>addLights</code></td><td><code>add-lights</code></td><td><code>false</code></td><td>With <code>lit="true"</code>, <code>true</code> adds a directional light, for worlds that have no lights of their own.</td></tr>
+</tbody></table></div>
+        <ul>
+          <li>Each placement is its own game. Its sync id is <code>room</code>, or the placement's own id when <code>room</code> is empty. Give placements the same <code>room</code> to share one game.</li>
+          <li><code>position</code> and <code>rotation</code> are Unity world values, and <code>scale</code> can be a single number.</li>
+          <li>The Scene-view gizmo shows the board at its default size; it does not follow <code>scale</code>.</li>
+          <li>A position of <code>0 0 0</code> means automatic: the UI panel sits just above the board. Any other value places it relative to the board.</li>
+        </ul>
+      </section>
+
       <section class="info-block">
         <h2>Features</h2>
-        <ul><li>Forced jumps, multi-jumps and kings</li><li>A turn panel with seats, Reset and Mute</li><li>Seat locking</li><li>Switches itself off when you are far away</li><li>Several independent boards in one world</li><li>Built-in pieces or GLB models</li></ul>
+        <ul>
+          <li>Forced jumps, multi-jumps and kings</li>
+          <li>A floating panel showing whose turn it is, with seats, Reset and Mute</li>
+          <li>An <strong>(i)</strong> button on the panel: who made the game, this guide, and a Donate button</li>
+          <li>Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)</li>
+          <li>Switches itself off when you are far away, so it costs nothing elsewhere in the world</li>
+          <li>Several independent boards in one world</li>
+          <li>Built-in pieces or GLB models</li>
+          <li>No server: everything syncs through the space's shared state</li>
+        </ul>
       </section>
 
       <section class="info-block">
         <h2>How to play</h2>
-        <ol><li>Click one of your pieces. Green shows the selected piece, blue shows where it can go.</li><li>Click a blue square to move.</li><li>If you can jump an opponent's piece, you must. Keep jumping while you can.</li><li>A piece that reaches the far side becomes a king (gold crown) and can move backwards.</li></ol>
+        <ol>
+          <li>Claim a side by clicking its seat on the panel, so only you can move it. Click it again to leave the seat. (Or just play: an unclaimed side can be moved by anyone.)</li>
+          <li>Click one of your pieces. Green shows the selected piece, blue shows where it can go.</li>
+          <li>Click a blue square to move.</li>
+          <li>If you can jump an opponent's piece, you must. Keep jumping while you can.</li>
+          <li>A piece that reaches the far side becomes a king (gold crown) and can move backwards.</li>
+          <li><strong>RESET</strong> starts a new game. <strong>MUTE</strong> turns the sounds off for you only.</li>
+          <li>The <strong>(i)</strong> button shows who made the game, opens this guide in your menu browser, and has a Donate button.</li>
+        </ol>
+      </section>
+
+      <section class="info-block">
+        <h2>Made by FireRat</h2>
+        <p>Checkers is free to play and free to put in your world. If you enjoy it, you can support more games like it: the <strong>Donate</strong> button in the game's <strong>(i)</strong> panel opens the donate panel in front of you, or go to <a href="https://firer.at/tip">firer.at/tip</a>.</p>
+        <p>The code is open source on <a href="https://github.com/FireRat666/Banter-Checkers" target="_blank">GitHub</a>, but you don't need anything from there to use the game.</p>
       </section>
     </main>
 

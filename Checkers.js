@@ -415,14 +415,17 @@
             }
 
             // Check for king promotion
-            if (piece.toLowerCase() === 'r' && toRow === 0) {
+            let crowned = false;
+            if (piece === 'r' && toRow === 0) {
                 this.setPiece(toRow, toCol, 'R'); // Red king
-            } else if (piece.toLowerCase() === 'b' && toRow === 7) {
+                crowned = true;
+            } else if (piece === 'b' && toRow === 7) {
                 this.setPiece(toRow, toCol, 'B'); // Black king
+                crowned = true;
             }
 
-            // Check for multi-jump
-            if (fullMove.type === 'jump' && this.canContinueJumping(toRow, toCol)) {
+            // Check for multi-jump. Being crowned ends the turn, even if the new king could jump again.
+            if (fullMove.type === 'jump' && !crowned && this.canContinueJumping(toRow, toCol)) {
                 this.mustJump = true;
                 this.selectedPiece = [toRow, toCol];
                 // Don't switch player, allow continuation
@@ -472,7 +475,8 @@
         valid: '#50ABF2',        // Blue
         redPiece: '#DC143C',     // Crimson red
         blackPiece: '#1A1A1A',   // Almost black
-        kingCrown: '#FFD700'     // Gold
+        kingCrown: '#FFD700',    // Gold
+        lastMove: '#CDD26A'      // The squares of the last move
     };
 
     function hexToVector4(hex) {
@@ -926,6 +930,7 @@
         const prev = sounds.prev;
         sounds.prev = JSON.parse(key);
         sounds.prevKey = key;
+        if (prev) { try { noteLastMove(prev, sounds.prev); } catch (e) { console.warn("Last move marker error", e); } }
         if (sounds.live && prev) {
             try { chooseSounds(prev, sounds.prev); } catch (e) { console.warn("Sound error", e); }
         }
@@ -1088,7 +1093,7 @@
     // --- AI ---
     // Picks a whole turn for `side` ('red' or 'black'): a list of steps [{ from, to }], several when
     // it is a chain of jumps. Same rules as CheckersGame: captures are forced, a jumping piece must
-    // keep jumping while it can, and a piece reaching the far row is crowned (and jumps on as a king).
+    // keep jumping while it can, and a piece reaching the far row is crowned, which ends the turn.
     //   easy: random, but takes the longest capture half the time
     //   medium: looks 4 moves ahead
     //   hard: looks as far ahead as it can in about 0.7 seconds (usually 7-9 moves)
@@ -1107,7 +1112,7 @@
                 const nb = b.map(row => row.slice());
                 nb[tr][tc] = crown(p, tr); nb[r][c] = null; nb[mr][mc] = null;
                 const step = { from: [r, c], to: [tr, tc] };
-                const more = chains(nb, tr, tc, side);
+                const more = nb[tr][tc] !== p ? [] : chains(nb, tr, tc, side); // crowned: the turn ends
                 if (more.length) for (const m of more) out.push({ steps: [step, ...m.steps], board: m.board, taken: 1 + m.taken });
                 else out.push({ steps: [step], board: nb, taken: 1 });
             }
@@ -1333,6 +1338,24 @@
                 }
             }
         }
+        for (const [row, col] of lastMoveCells) {
+            const squareId = rowColToSquare(row, col);
+            if (state.tiles[squareId]) setMaterialColor(state.tiles[squareId], COLORS.lastMove);
+        }
+    }
+
+    // --- Last move ---
+    // The squares a piece moved from and to are tinted, so everyone can see what just happened. Worked
+    // out by comparing each new board with the one before (see soundForState), so after joining it
+    // shows from the next move. A board change also clears any selection made on the old board.
+    let lastMoveCells = [];
+    function noteLastMove(prev, next) {
+        const changes = boardDiff(prev.board, next.board);
+        if (!changes.length) return;
+        const to = changes.filter(d => !d.was && d.now);
+        const from = to.length === 1 ? changes.filter(d => d.was && !d.now && d.was.toLowerCase() === to[0].now.toLowerCase()) : [];
+        lastMoveCells = to.length === 1 && from.length === 1 ? [[from[0].r, from[0].c], [to[0].r, to[0].c]] : [];
+        clearSelection();
     }
 
     async function setupGameListeners() {
@@ -1440,7 +1463,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1450,10 +1473,12 @@
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
         const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
-        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds.
+        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed on this
+        // device's clock from when the last action arrived here, because players' clocks can be minutes
+        // apart and lastActionTime comes from whoever wrote it.
         const idle = side => {
             if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
-            return Date.now() - P.lastActionTime > config.lockTimeout * 1000;
+            return Date.now() - P.seenAt > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
         const isHost = () => {
@@ -1471,13 +1496,16 @@
             data.lastActionTime = Date.now();
             P.data = data;
             P.lastActionTime = data.lastActionTime;
+            P.seenAt = Date.now();
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
             P.data = data || null;
             P.seats = (data && data.seats) || {};
-            P.lastActionTime = (data && data.lastActionTime) || 0;
+            const t = (data && data.lastActionTime) || 0;
+            if (t !== P.lastActionTime) P.seenAt = Date.now();
+            P.lastActionTime = t;
             update();
             checkAI();
         }

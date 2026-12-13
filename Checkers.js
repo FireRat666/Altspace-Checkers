@@ -476,7 +476,8 @@
         redPiece: '#DC143C',     // Crimson red
         blackPiece: '#1A1A1A',   // Almost black
         kingCrown: '#FFD700',    // Gold
-        lastMove: '#CDD26A'      // The squares of the last move
+        lastMove: '#CDD26A',     // The squares of the last move
+        mustJump: '#E57373'      // Pieces that must jump (shown when you pick another one)
     };
 
     function hexToVector4(hex) {
@@ -1286,6 +1287,17 @@
                 // Highlight valid moves (respecting forced jumps)
                 const allMoves = game.getAllValidMoves();
                 const validMoves = allMoves.filter(m => m.from[0] === row && m.from[1] === col);
+                if (!validMoves.length && allMoves.length && allMoves[0].type === 'jump') {
+                    // This piece can't move because a capture is forced elsewhere: say so, and show
+                    // the pieces that can jump.
+                    clearSelection();
+                    showTurnNotice("You must jump");
+                    for (const m of allMoves) {
+                        const from = rowColToSquare(m.from[0], m.from[1]);
+                        if (state.tiles[from]) setMaterialColor(state.tiles[from], COLORS.mustJump);
+                    }
+                    return;
+                }
                 validMoves.forEach(move => {
                     const [toRow, toCol] = move.to;
                     const toSquare = rowColToSquare(toRow, toCol);
@@ -1497,10 +1509,21 @@
             P.data = data;
             P.lastActionTime = data.lastActionTime;
             P.seenAt = Date.now();
+            // Every write is marked, so we can tell if it never came back from the space: two people
+            // moving at the same moment both write the whole state, and only the last write stays.
+            const writeId = Math.random().toString(36).slice(2, 10);
+            data.writeId = writeId;
+            P.sent = { id: writeId, confirmed: false };
+            clearTimeout(P.sentTimer);
+            P.sentTimer = setTimeout(() => {
+                if (P.sent && P.sent.id === writeId && !P.sent.confirmed) notice("Your move was lost: someone moved at the same time");
+                P.sent = null;
+            }, 5000);
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
+            if (P.sent && data && data.writeId === P.sent.id) P.sent.confirmed = true;
             P.data = data || null;
             P.seats = (data && data.seats) || {};
             const t = (data && data.lastActionTime) || 0;

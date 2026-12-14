@@ -1475,7 +1475,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [] };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1513,17 +1513,22 @@
             // moving at the same moment both write the whole state, and only the last write stays.
             const writeId = Math.random().toString(36).slice(2, 10);
             data.writeId = writeId;
-            P.sent = { id: writeId, confirmed: false };
-            clearTimeout(P.sentTimer);
-            P.sentTimer = setTimeout(() => {
-                if (P.sent && P.sent.id === writeId && !P.sent.confirmed) notice("Your move was lost: someone moved at the same time");
-                P.sent = null;
+            // Each write keeps its own deadline. Seeing a later write of ours also settles the earlier ones,
+            // since each write is built on top of the ones before it.
+            const entry = { id: writeId };
+            entry.timer = setTimeout(() => {
+                const k = P.sent.indexOf(entry);
+                if (k < 0) return;
+                P.sent.splice(k, 1);
+                notice("Your move was lost: someone moved at the same time");
             }, 5000);
+            P.sent.push(entry);
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
-            if (P.sent && data && data.writeId === P.sent.id) P.sent.confirmed = true;
+            const confirmed = data ? P.sent.findIndex(w => w.id === data.writeId) : -1;
+            if (confirmed >= 0) for (const w of P.sent.splice(0, confirmed + 1)) clearTimeout(w.timer);
             P.data = data || null;
             P.seats = (data && data.seats) || {};
             const t = (data && data.lastActionTime) || 0;
@@ -1659,6 +1664,8 @@
                 AI.timer = null;
                 const now = P.seats[side];
                 if (opts.turn() !== side || !now || !now.ai || `${P.lastActionTime}:${side}:${now.ai}` !== tag) return;
+                const driver = me();
+                if (!driver || aiDriver() !== driver.uid) return; // someone else drives the AI now
                 try { opts.ai.play(side, now.ai); } catch (e) { console.error(opts.title + ": AI move failed", e); }
             }, 700 + Math.random() * 600);
         }

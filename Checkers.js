@@ -1193,9 +1193,12 @@
             }
             return best;
         };
+        // The turns to choose from at the root: every turn, or only `onlyFrom`'s jump chains (mid-chain).
+        let onlyFrom = null;
+        const rootTurns = (b, side) => onlyFrom ? chains(b, onlyFrom[0], onlyFrom[1], side) : turns(b, side);
         const rootSearch = (b, side, depth) => {
             let best = -Infinity, picks = [];
-            for (const t of turns(b, side)) {
+            for (const t of rootTurns(b, side)) {
                 const v = -search(t.board, other(side), depth - 1, -Infinity, Infinity, 1);
                 if (timedOut) return null;
                 if (v > best) { best = v; picks = [t]; } else if (v === best) picks.push(t);
@@ -1204,9 +1207,11 @@
         };
         const pick = list => list && list.length ? list[Math.floor(Math.random() * list.length)] : null;
         return {
-            choose(board, side, level) {
+            // `from`: mid-chain, only that piece may go on jumping.
+            choose(board, side, level, from = null) {
                 const b = board.map(row => row.slice());
-                const list = turns(b, side);
+                onlyFrom = from;
+                const list = rootTurns(b, side);
                 if (!list.length) return null;
                 deadline = Infinity; timedOut = false;
                 let t;
@@ -1239,9 +1244,7 @@
         // Mid-chain (a player left during a jump chain): only that piece's jumps are allowed.
         let steps;
         if (game.mustJump && game.selectedPiece) {
-            const jumps = game.getAllValidMoves();
-            if (!jumps.length) return;
-            steps = [jumps[Math.floor(Math.random() * jumps.length)]];
+            steps = CheckersAI.choose(game.board, side, level, game.selectedPiece);
         } else {
             steps = CheckersAI.choose(game.board, side, level);
         }
@@ -1559,7 +1562,8 @@
             const contains = new Set();
             const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
-            if (isBoardKind(kind) && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
             const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
             entry.timer = setTimeout(() => lost(entry), 5000);
@@ -1646,6 +1650,16 @@
         // --- Rules ---
         // True if the local player may move for `side`. Takes over an abandoned seat; otherwise
         // shows a notice and returns false when someone else holds it.
+        // True if the local player could move for `side` now (their seat, a free seat or no seat),
+        // without taking the seat or showing a notice.
+        function couldMove(side) {
+            const seat = P.seats[side];
+            if (!seat) return true;
+            if (seat.ai) return false;
+            const m = me();
+            return !!m && (String(seat.uid) === m.uid || free(side));
+        }
+
         function mayMove(side) {
             const seat = P.seats[side];
             if (!seat) return true;
@@ -1722,7 +1736,7 @@
             const m = me();
             if (!m) return notice("Could not find your user id");
             const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
-            if (!opts.resetFreely() && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+            if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
                 return notice("Only the seated players can change the AI");
             }
             const aiSide = opts.sides.find(s => isAI(s.id));
@@ -1952,7 +1966,7 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, idleIn, mayMove, notice, update, clickSeat, clickReset, clickAI };
+        const api = { build, stamp, load, idleIn, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,

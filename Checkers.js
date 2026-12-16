@@ -1516,8 +1516,10 @@
         // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed on this
         // device's clock from when the last action arrived here, because players' clocks can be minutes
         // apart and lastActionTime comes from whoever wrote it.
+        // Not while a board write of ours is on its way: the turn shown then is our local one, not one
+        // anyone has seen, so its idle time hasn't started.
         const idle = side => {
-            if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.obs.key) return false;
+            if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.obs.key || boardPending()) return false;
             return Date.now() - P.obs.seenAt > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
@@ -1550,6 +1552,9 @@
             return changes;
         }
         const keeps = (changes, seats) => Object.keys(changes).every(k => sameSeat(changes[k], (seats || {})[k]));
+        // True if the write (or a pending write it carries) changes the board.
+        const carriesBoard = w => [...w.kinds.values()].some(isBoardKind);
+        const boardPending = () => P.sent.some(carriesBoard);
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
             if (P.nextKind) { kind = P.nextKind; P.nextKind = null; }
@@ -1566,7 +1571,9 @@
             if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
             if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
             const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
-            entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
+            // What this write carries, by write id: an id is dropped once that write is seen, so a loss reports
+            // only what is still unconfirmed.
+            entry.kinds = new Map([[writeId, kind], ...P.sent.filter(w => contains.has(w.id)).map(w => [w.id, w.kind])]);
             entry.timer = setTimeout(() => lost(entry), 5000);
             P.sent.push(entry);
             if (isBoardKind(kind)) P.localMoves.push(writeId);
@@ -1587,7 +1594,7 @@
             P.sent.splice(k, 1);
             // A newer write of ours that contains this one decides for both.
             if (P.sent.some(w => w.contains.has(entry.id))) return;
-            for (const kind of entry.kinds) if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
+            for (const kind of entry.kinds.values()) if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
             if (!P.sent.length) restoreObserved();
             else if (!opts.optimistic || !P.sent.some(w => isBoardKind(w.kind))) showLost();
             // else: the board still shows a move of ours on its way; say so once it is back to a saved state
@@ -1613,7 +1620,14 @@
             const id = data && data.writeId;
             const hit = id ? P.sent.find(w => w.id === id) : null;
             const done = new Set(hit ? [hit.id, ...hit.contains] : []);
-            for (const w of P.sent) if (!isBoardKind(w.kind) && keeps(w.changes, data && data.seats)) done.add(w.id);
+            for (const w of P.sent) for (const d of done) if (w.id !== d) w.kinds.delete(d);
+            // A seat match confirms a seat write's seats only. One that also carries a move of ours that hasn't been
+            // seen stays pending for that move, so the move is still confirmed or reported lost.
+            for (const w of P.sent) {
+                if (isBoardKind(w.kind) || !keeps(w.changes, data && data.seats)) continue;
+                w.kinds.delete(w.id);
+                if (carriesBoard(w)) w.changes = {}; else done.add(w.id);
+            }
             const resetDone = P.sent.some(w => done.has(w.id) && w.kind === 'reset');
             for (const w of P.sent) if (done.has(w.id)) clearTimeout(w.timer);
             P.sent = P.sent.filter(w => !done.has(w.id));
@@ -1621,12 +1635,18 @@
             // A different write starts a new idle period, even with the same lastActionTime; the same write
             // seen again (an echo, or a reload after a lost write) doesn't.
             const key = id || t;
+            const before = P.obs.seats;
             P.obs = { data: data || null, seats: { ...((data && data.seats) || {}) }, key, seenAt: key !== P.obs.key ? Date.now() : P.obs.seenAt };
             P.data = data || null;
             P.localMoves = []; // the game's board is this state's now
             // Seats: the observed ones, with our seat changes still on their way on top.
             P.seats = { ...P.obs.seats };
-            for (const w of P.sent) Object.assign(P.seats, w.changes);
+            // A seat taken over by a move of ours still on its way gives way to a claim this state shows for that
+            // seat (the move stays pending, to be confirmed or reported lost).
+            for (const w of P.sent) for (const k of Object.keys(w.changes)) {
+                if (isBoardKind(w.kind) && !sameSeat(P.obs.seats[k], before[k])) continue;
+                P.seats[k] = w.changes[k];
+            }
             P.lastActionTime = t;
             if (!P.sent.some(w => isBoardKind(w.kind))) showLost();
             if (resetDone && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
@@ -1637,7 +1657,7 @@
             P.seats = seats;
             // Built on the observed state, unless a move of ours is still on its way (then on that move, so
             // this write carries it rather than undoing it).
-            const base = (P.sent.some(w => isBoardKind(w.kind)) ? P.data : P.obs.data) || opts.getState();
+            const base = (boardPending() ? P.data : P.obs.data) || opts.getState();
             const data = stamp({ ...base, seats }, kind);
             scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
             update();
@@ -1646,7 +1666,7 @@
         // Milliseconds until `side`'s seat counts as idle (Infinity if it never will as things stand).
         function idleIn(side) {
             const seat = P.seats[side];
-            if (!seat || seat.ai || !(config.lockTimeout > 0) || opts.turn() !== side || !P.obs.key || !present(seat.uid)) return Infinity;
+            if (!seat || seat.ai || !(config.lockTimeout > 0) || opts.turn() !== side || !P.obs.key || !present(seat.uid) || boardPending()) return Infinity;
             return Math.max(0, config.lockTimeout * 1000 - (Date.now() - P.obs.seenAt));
         }
 

@@ -621,7 +621,7 @@
                         BS.GeometryType.BoxGeometry,
                         { width: 0.5, height: 0.1, depth: 0.5 },
                         false, // hasCollider
-                        1.0, // opacity
+                        config.hideBoard ? 0 : 1.0, // opacity
                         true // isTile
                     );
 

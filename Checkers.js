@@ -531,6 +531,7 @@
         const startBoard = JSON.stringify(checkersGame.createInitialBoard());
         panel = createGamePanel({
             optimistic: true, // the board changes before the write goes out
+            blank: () => new CheckersGame().getBoardState(), // the opening position, for a game with nothing saved yet
             // A move of ours that never came back: show the saved game again (the board was already changed
             // here), or the opening position if nothing is saved. Going back isn't a move, so it gets no
             // last-move marker or move sound.
@@ -1470,58 +1471,75 @@
     // --- Shared internet time ---
     // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
     // compared with this device's clock directly. When the game loads it asks the internet for the time
-    // (firer.at first, then public time servers) and works out how far this device's clock is off:
-    // netNow() is the corrected time. If no source answers, netNow() is this device's own clock and
-    // NET_TIME.synced stays false; times saved by a player without the internet time aren't trusted either
-    // (the game then times things from when this device first saw them, as before). One check is shared by
-    // every FireRat game on the page.
+    // (firer.at first, then public time servers) and netNow() is that time, kept running on a steady clock
+    // (performance.now, which changing the device's clock doesn't move). If no source answers, netNow() is
+    // this device's own clock and NET_TIME.synced stays false. A time saved in the game counts as internet
+    // time only if it was saved with a matching internet-time copy beside it; anything else is timed from when this device first saw
+    // it, as before. Every minute the steady clock is checked against the device's clock: if they have
+    // drifted apart (the clock was changed, or the device slept), the time is asked for again, and until it
+    // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime) return w.__firerNetTime;
-        const clock = { offset: 0, synced: false, source: 'device' };
-        w.__firerNetTime = clock;
-        // Asks one source; returns how far this device's clock is behind it (ms), timed from the middle of
-        // the request.
+        if (w.__firerNetTime2) return w.__firerNetTime2;
+        const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const clock = { synced: false, source: 'device', base: null, offset: 0 };
+        w.__firerNetTime2 = clock;
+        clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
+        // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
+        // round trip after the server read its clock).
         const ask = async (url, read) => {
             const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
             const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
             try {
-                const t0 = Date.now();
+                const m0 = mono();
                 const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
-                const t1 = Date.now();
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const server = await read(res);
+                const m1 = mono();
                 if (!Number.isFinite(server)) throw new Error('no time in the answer');
-                return server - (t0 + t1) / 2;
+                return { net: server + (m1 - m0) / 2, mono: m1, wall: Date.now() };
             } finally { if (timer) clearTimeout(timer); }
         };
         const SOURCES = [
             // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
             // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
             ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
-            // Public time servers that any website may ask.
+            // Public time servers that any website may ask (no key).
             ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
-            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
-            ['worldtimeapi.org', 'https://worldtimeapi.org/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }]
+            ['utctime.app', 'https://utctime.app/api/now', async r => { const j = await r.json(); return Number(j.unix_ms); }],
+            ['timezone.io', 'https://worldtime.timezone.io/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }]
         ];
-        clock.ready = (async () => {
-            if (typeof fetch !== 'function') return;
+        const calibrate = async () => {
+            if (typeof fetch !== 'function') return false;
             for (const [name, url, read] of SOURCES) {
                 try {
-                    const offset = await ask(url, read);
-                    if (Math.abs(offset) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
-                    clock.offset = offset;
+                    const base = await ask(url, read);
+                    if (Math.abs(base.net - base.wall) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.base = base;
+                    clock.offset = base.net - base.wall;
                     clock.synced = true;
                     clock.source = name;
-                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-offset)} ms off`);
-                    return;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-clock.offset)} ms off`);
+                    return true;
                 } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
             }
             console.warn("No internet time: using this device's clock");
-        })();
+            return false;
+        };
+        clock.ready = calibrate();
+        let checking = false;
+        setInterval(async () => {
+            if (!clock.synced || checking) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) < 2000) return;
+            checking = true;
+            clock.synced = false; // until it answers again, everything is timed as without internet time
+            try { await calibrate(); } finally { checking = false; }
+        }, 60000);
         return clock;
     })();
-    const netNow = () => Date.now() + NET_TIME.offset;
+    const netNow = () => Math.round(NET_TIME.now());
 
     // --- Game panel: turn, seats, Reset and Mute, seat locking, and switching off when far away ---
     // The same code is in each of the two-player board games (it started in Chess). It uses the
@@ -1559,7 +1577,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lastShown: new Set(), releaseLater: new Set() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), lastShown: new Set(), releaseLater: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1570,12 +1588,13 @@
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
         const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
         // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed by the internet
-        // time (netNow) from when the state was saved, when both this device and its writer had that time;
+        // time (netNow) from when the state was saved, when it was saved as internet time (netTime, a copy of
+        // lastActionTime, matches it) and this device has that time too;
         // otherwise on this device's clock from when the state arrived here, because players' clocks can be
         // minutes apart and lastActionTime comes from whoever wrote it.
         const idleAge = () => {
             const d = P.obs.data;
-            if (NET_TIME.synced && d && d.netTime === true && d.lastActionTime > 0) return Math.max(0, netNow() - d.lastActionTime);
+            if (NET_TIME.synced && d && d.lastActionTime > 0 && d.netTime === d.lastActionTime) return Math.max(0, netNow() - d.lastActionTime);
             return Date.now() - P.obs.seenAt;
         };
         // Not while a board write of ours is on its way: the turn shown then is our local one, not one
@@ -1625,16 +1644,18 @@
         function carriesBoard(w) { return [...w.kinds.values()].some(isBoardKind); }
         function boardPending() { return P.sent.some(carriesBoard); }
         // A game state without what changes on every write (ids, times, seats): the position itself.
-        const boardSig = d => JSON.stringify(d || null, (k, v) => ['writeId', 'lastActionTime', 'netTime', 'seats', 'lastModified', 'at'].includes(k) ? undefined : v);
+        // (marked dead stones in any order are the same marking)
+        const boardSig = d => JSON.stringify(d || null, (k, v) => ['writeId', 'lastActionTime', 'netTime', 'seats', 'lastModified', 'at'].includes(k) ? undefined : (k === 'dead' && Array.isArray(v) ? [...v].sort() : v));
         function blankState() { try { return opts.blank ? opts.blank() : null; } catch (e) { return null; } }
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
             if (P.nextKind) { kind = P.nextKind; P.nextKind = null; }
             if (kind === 'move' && ((data.lastMove && data.lastMove.uid === 'ai') || (data.moveBy && data.moveBy.uid === 'ai'))) kind = 'aimove';
             const builtOn = data.writeId;
+            const before = P.data; // the position this write was made from (for its sig)
             data.seats = { ...P.seats };
             data.lastActionTime = netNow();
-            data.netTime = NET_TIME.synced; // whether lastActionTime is internet time (see idleAge)
+            data.netTime = NET_TIME.synced ? data.lastActionTime : null; // equal to lastActionTime when that is internet time (see idleAge)
             const writeId = Math.random().toString(36).slice(2, 10);
             data.writeId = writeId;
             P.data = data;
@@ -1663,7 +1684,9 @@
             // Same move from the same position (e.g. PASS pressed again while the first is on its way): the echo
             // of either settles both. Not resets: two resets from one position are still two resets.
             // With nothing saved yet, the position is the opening one (opts.blank), as it is once a save of it arrives.
-            if (isBoardKind(kind) && kind !== 'reset') entry.sig = `${kind}|${boardSig(P.obs.data || blankState())}|${boardSig(data)}`;
+            // Where the board changes before the write goes out (opts.optimistic), the position is the one shown
+            // when the move was made (e.g. the start of a Checkers jump), else the saved one.
+            if (isBoardKind(kind) && kind !== 'reset') entry.sig = `${kind}|${boardSig((opts.optimistic ? before : P.obs.data) || blankState())}|${boardSig(data)}`;
             entry.timer = setTimeout(() => lost(entry), 5000);
             P.meta.set(writeId, entry);
             P.sent.push(entry);
@@ -1692,20 +1715,34 @@
                 return;
             }
             // A seat change that a pending write of ours also carries (a move made from that seat): that write
-            // now carries it too, so it is settled with it, or reported with it if that write is lost.
-            const sides = Object.keys(entry.changes);
-            if (!isBoardKind(entry.kind) && entry.kinds.has(entry.id) && entry.kinds.size === 1 && sides.length) {
-                // (by the seats it actually sent: a side it didn't change still went out as it was)
-                const carrier = P.sent.find(w => sides.every(s => sameSeat(((w.data && w.data.seats) || {})[s], entry.changes[s])));
-                if (carrier) { carrier.kinds.set(entry.id, entry.kind); return; }
-            }
+            // now carries it too, so it is settled with it, or reported with it if that write is lost. Each seat
+            // change this write still carries is handed on by itself; only what no pending write carries is reported.
+            const report = [];
             for (const [id, kind] of entry.kinds) {
+                const e = P.meta.get(id);
+                const ch = e ? e.changes : {};
+                const sides = Object.keys(ch);
+                if (!isBoardKind(kind) && sides.length) {
+                    // (by the seats it actually sent: a side it didn't change still went out as it was)
+                    const carrier = P.sent.find(w => sides.every(s => sameSeat(((w.data && w.data.seats) || {})[s], ch[s])));
+                    if (carrier) { carrier.kinds.set(id, kind); continue; }
+                }
+                report.push([id, kind]);
+            }
+            if (!report.length && entry.kinds.size) return; // all handed on
+            for (const [id, kind] of report) {
                 if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
                 P.lostIds.push([id, kind]);
                 const e = P.meta.get(id);
                 if (!isBoardKind(kind) && e && Object.keys(e.changes).length) P.lostChanges.push([id, { ...e.changes }]); // see load
+                // Its order (a late reset retires the moves before it) and, for a move, what it was (a retry of the
+                // same move that gets through takes this back).
+                P.lostInfo.push([id, { seq: e ? e.seq : 0, sig: e && e.sig && !Object.keys(e.changes).length ? e.sig : null }]);
+                // A lost reset that still shows up later says "Game reset" then, even after this notice has gone.
+                if (kind === 'reset') P.lateResets.set(id, Date.now() + 30000);
             }
-            P.lostLineage.push([entry.id, [...entry.kinds.keys()]]); // what a late echo of this write would show
+            if (report.some(([, k]) => k === 'reset')) P.lateResets.set(entry.id, Date.now() + 30000);
+            P.lostLineage.push([entry.id, report.map(([x]) => x)]); // what a late echo of this write would show
             if (!P.sent.length) { restoreObserved(); retryReleases(); }
             else if (!opts.optimistic || !boardPending()) showLost();
             // else: the board still shows a move of ours on its way; say so once it is back to a saved state
@@ -1723,12 +1760,19 @@
         }
         // One notice for everything lost close together. It remembers the writes it is about, so it is taken
         // back if one of them shows up after all (see load).
+        // A loss notice still up is added to, so a late echo of an earlier write still takes back only its part.
         function showLost() {
             if (!P.lostKinds.length) return;
-            notice(P.lostKinds.map(k => LOST[k] || LOST.move).join(' / '));
-            P.noticeIds = new Map(P.lostIds);
-            P.noticeLineage = new Map(P.lostLineage);
-            P.noticeChanges = new Map(P.lostChanges);
+            const ids = new Map([...P.noticeIds, ...P.lostIds]);
+            const lineage = new Map([...P.noticeLineage, ...P.lostLineage]);
+            const changes = new Map([...P.noticeChanges, ...P.lostChanges]);
+            const info = new Map([...P.noticeInfo, ...P.lostInfo]);
+            notice([...new Set(ids.values())].map(k => LOST[k] || LOST.move).join(' / '));
+            P.noticeIds = ids;
+            P.noticeLineage = lineage;
+            P.noticeChanges = changes;
+            P.noticeInfo = info;
+            P.lostInfo = [];
             P.lostKinds = [];
             P.lostIds = [];
             P.lostLineage = [];
@@ -1800,18 +1844,38 @@
             // A write we said was lost has shown up after all: take back what it carried; the rest of the notice stays.
             // A lost seat or VS AI change that this state has anyway (whoever wrote it) is taken back too.
             const seatBack = [...P.noticeChanges].filter(([, ch]) => keeps(ch, seats)).map(([x]) => x);
-            if ((id && (P.noticeIds.has(id) || P.noticeLineage.has(id))) || seatBack.length) {
+            // A lost move made again from the same position, which this state shows: that notice is taken back too.
+            const sigBack = [...P.noticeInfo].filter(([x, i]) => i.sig && sigs.has(i.sig) && P.noticeIds.has(x)).map(([x]) => x);
+            let lateReset = false;
+            if ((id && (P.noticeIds.has(id) || P.noticeLineage.has(id))) || seatBack.length || sigBack.length) {
                 const back = new Set(id && (P.noticeIds.has(id) || P.noticeLineage.has(id)) ? [id, ...(P.noticeLineage.get(id) || []), ...(known ? known.contains : [])] : []);
-                for (const x of seatBack) back.add(x);
-                const wasReset = [...back].some(x => P.noticeIds.get(x) === 'reset');
+                for (const x of [...seatBack, ...sigBack]) back.add(x);
+                const resets = [...back].filter(x => P.noticeIds.get(x) === 'reset');
+                const wasReset = resets.length > 0;
+                // A late reset replaced the board our earlier lost moves were made on: their notices go too.
+                const resetSeq = Math.max(0, ...resets.map(x => (P.noticeInfo.get(x) || {}).seq || 0));
+                for (const [x, k] of P.noticeIds) if (isBoardKind(k) && k !== 'reset' && ((P.noticeInfo.get(x) || {}).seq || Infinity) < resetSeq) back.add(x);
+                for (const x of resets) P.lateResets.delete(x);
+                lateReset = wasReset;
                 const left = [...P.noticeIds].filter(([x]) => !back.has(x));
                 const lineage = [...P.noticeLineage].filter(([x]) => !back.has(x));
+                const changes = [...P.noticeChanges].filter(([x]) => !back.has(x));
+                const info = [...P.noticeInfo].filter(([x]) => !back.has(x));
                 const kinds = [...new Set(left.map(([, k]) => k))];
                 const text = [wasReset && !opts.optimistic ? "Game reset" : '', ...kinds.map(k => LOST[k] || LOST.move)].filter(Boolean).join(' / ');
                 if (text) notice(text); else P.notice = '';
+                // (after notice(), which starts a new notice with none of these)
                 P.noticeIds = new Map(left);
                 P.noticeLineage = new Map(lineage);
-                P.noticeChanges = new Map([...P.noticeChanges].filter(([x]) => !back.has(x)));
+                P.noticeChanges = new Map(changes);
+                P.noticeInfo = new Map(info);
+            }
+            // A reset of ours reported lost whose notice has gone, showing up now: say so once.
+            const now = Date.now();
+            for (const [x, until] of P.lateResets) if (until < now) P.lateResets.delete(x);
+            if (id && P.lateResets.has(id)) {
+                P.lateResets.delete(id);
+                if (!lateReset && !confirmed.size && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
             }
             P.lastShown = shown;
             const t = (data && data.lastActionTime) || 0;
@@ -1845,6 +1909,7 @@
                 P.lostKinds = [...new Set(P.lostIds.map(([, k]) => k))];
                 P.lostLineage = P.lostLineage.filter(([x]) => !shown.has(x));
                 P.lostChanges = P.lostChanges.filter(([x]) => P.lostIds.some(([y]) => y === x));
+                P.lostInfo = P.lostInfo.filter(([x]) => P.lostIds.some(([y]) => y === x));
             }
             if (!boardPending()) showLost();
             if (confirmed.size && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
@@ -2037,10 +2102,11 @@
             P.noticeIds = new Map(); // a new notice isn't about earlier lost writes
             P.noticeLineage = new Map();
             P.noticeChanges = new Map();
+            P.noticeInfo = new Map();
             P.notice = text;
             clearTimeout(P.noticeTimer);
             // Once it has gone, a late write coming back doesn't bring it back up.
-            P.noticeTimer = setTimeout(() => { P.notice = ''; P.noticeIds = new Map(); P.noticeLineage = new Map(); P.noticeChanges = new Map(); update(); }, 3000);
+            P.noticeTimer = setTimeout(() => { P.notice = ''; P.noticeIds = new Map(); P.noticeLineage = new Map(); P.noticeChanges = new Map(); P.noticeInfo = new Map(); update(); }, 3000);
             update();
         }
         function seatText(side) {
@@ -2229,6 +2295,8 @@
             update();
         });
 
+        // Once the internet time is known (or known to be missing), idle seats are worked out with it: show that.
+        NET_TIME.ready.then(() => { update(); if (opts.onClock) opts.onClock(); });
         const api = { build, stamp, load, idleIn, mayMove, couldMove, busy: () => resetPending() || readOnly(false), obsKey: () => P.obs.key, shown: id => P.lastShown.has(id), notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {

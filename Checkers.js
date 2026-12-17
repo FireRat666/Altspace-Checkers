@@ -1503,7 +1503,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lastShown: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1583,6 +1583,13 @@
             P.edited = null;
             entry.kinds = new Map([[writeId, kind]]);
             entry.resets = new Map(kind === 'reset' ? [[writeId, entry.seq]] : []);
+            // Seats taken from a player who is still here (allowed only because they were idle), with the seat they
+            // replace: shown as ours only until a new state from someone else still has that player there (see load).
+            entry.idleClaims = {};
+            for (const k of Object.keys(entry.changes)) {
+                const old = P.obs.seats[k], now = entry.changes[k];
+                if (old && !old.ai && present(old.uid) && now && String(now.uid) !== String(old.uid)) entry.idleClaims[k] = old;
+            }
             for (const id of contains) {
                 const c = P.meta.get(id);
                 if (!c) continue;
@@ -1611,8 +1618,13 @@
             const k = P.sent.indexOf(entry);
             if (k < 0) return;
             P.sent.splice(k, 1);
-            // A newer write of ours that contains this one decides for both.
-            if (P.sent.some(w => w.contains.has(entry.id))) return;
+            // A newer write of ours that contains this one decides for both: it takes on what this one still carries
+            // (also effects handed to this one after the newer write was made), to settle or report.
+            const heirs = P.sent.filter(w => w.contains.has(entry.id));
+            if (heirs.length) {
+                for (const w of heirs) for (const [k, v] of entry.kinds) w.kinds.set(k, v);
+                return;
+            }
             // A seat change that a pending write of ours also carries (a move made from that seat): that write
             // now carries it too, so it is settled with it, or reported with it if that write is lost.
             const sides = Object.keys(entry.changes);
@@ -1624,6 +1636,7 @@
                 if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
                 P.lostIds.push([id, kind]);
             }
+            P.lostLineage.push([entry.id, [...entry.kinds.keys()]]); // what a late echo of this write would show
             if (!P.sent.length) restoreObserved();
             else if (!opts.optimistic || !boardPending()) showLost();
             // else: the board still shows a move of ours on its way; say so once it is back to a saved state
@@ -1645,8 +1658,10 @@
             if (!P.lostKinds.length) return;
             notice(P.lostKinds.map(k => LOST[k] || LOST.move).join(' / '));
             P.noticeIds = new Map(P.lostIds);
+            P.noticeLineage = new Map(P.lostLineage);
             P.lostKinds = [];
             P.lostIds = [];
+            P.lostLineage = [];
         }
         // Call with every game state loaded from the space (after the game has loaded it).
         function load(data) {
@@ -1659,10 +1674,13 @@
             // Equivalent attempts (same move from the same position) count as shown too, for their board change;
             // a seat they also changed only once this state has that seat.
             const sigs = new Set([...shown].map(x => P.meta.get(x)).filter(e => e && e.sig).map(e => e.sig));
-            for (const w of P.sent) {
+            // Also attempts whose own timers have run out but which a pending write still carries. The board change
+            // is settled in every write that carries it; a seat change still needs a state that has that seat.
+            for (const w of P.meta.values()) {
                 if (!w.sig || !sigs.has(w.sig) || shown.has(w.id)) continue;
                 if (keeps(w.changes, seats)) { shown.add(w.id); continue; }
-                w.kind = 'seats'; w.kinds.set(w.id, 'seats'); w.sig = null; // only its seat change is still on its way
+                w.kind = 'seats'; w.sig = null; // only its seat change is still on its way
+                for (const e of P.meta.values()) if (e.kinds.has(w.id)) e.kinds.set(w.id, 'seats');
             }
             // Resets this state shows: only a write of ours in its lineage confirms one, never a seat match.
             const confirmed = new Map();
@@ -1700,28 +1718,50 @@
             P.sent = P.sent.filter(w => !done.has(w.id));
             if (!P.sent.length) P.meta.clear();
             // A write we said was lost has shown up after all: take that notice back.
-            const late = id && P.noticeIds.get(id);
-            if (late) {
-                P.noticeIds = new Map();
-                P.notice = late === 'reset' && !opts.optimistic ? "Game reset" : '';
+            // A write we said was lost has shown up after all: take back what it carried; the rest of the notice stays.
+            if (id && (P.noticeIds.has(id) || P.noticeLineage.has(id))) {
+                const back = new Set([id, ...(P.noticeLineage.get(id) || []), ...(known ? known.contains : [])]);
+                const wasReset = [...back].some(x => P.noticeIds.get(x) === 'reset');
+                const left = [...P.noticeIds].filter(([x]) => !back.has(x));
+                const lineage = [...P.noticeLineage].filter(([x]) => !back.has(x));
+                const kinds = [...new Set(left.map(([, k]) => k))];
+                const text = [wasReset && !opts.optimistic ? "Game reset" : '', ...kinds.map(k => LOST[k] || LOST.move)].filter(Boolean).join(' / ');
+                if (text) notice(text); else P.notice = '';
+                P.noticeIds = new Map(left);
+                P.noticeLineage = new Map(lineage);
             }
+            P.lastShown = shown;
             const t = (data && data.lastActionTime) || 0;
             // A different write starts a new idle period, even with the same lastActionTime; the same write
             // seen again (an echo, or a reload after a lost write) doesn't.
             const key = id || t;
+            const fresh = key !== P.obs.key;
             const before = P.obs.seats;
             P.obs = { data: data || null, seats: { ...seats }, key, seenAt: key !== P.obs.key ? Date.now() : P.obs.seenAt };
             P.data = data || null;
             P.localMoves = []; // the game's board is this state's now
             // Seats: the observed ones, with our seat changes still on their way on top. A side someone else has
             // just changed (a state not written by us shows a different seat there than before) is theirs: our
-            // pending change for it is dropped for good, so it can't be used or written over them.
+            // pending change for that side isn't used.
             P.seats = { ...P.obs.seats };
+            // The change stays pending (a state that shows it confirms it, else it is reported lost); it just isn't used.
+            // The same goes for a seat we took because its player was idle, once a new state from someone else
+            // still has that player there: they have acted since, so they aren't idle.
             for (const w of P.sent) for (const k of Object.keys(w.changes)) {
-                if (!known && !sameSeat(P.obs.seats[k], before[k]) && !sameSeat(P.obs.seats[k], w.changes[k])) { delete w.changes[k]; continue; }
-                P.seats[k] = w.changes[k];
+                if (!w.hidden) w.hidden = new Set();
+                if (!known && !sameSeat(P.obs.seats[k], before[k]) && !sameSeat(P.obs.seats[k], w.changes[k])) w.hidden.add(k);
+                if (!known && fresh && w.idleClaims && w.idleClaims[k] && sameSeat(P.obs.seats[k], w.idleClaims[k])) w.hidden.add(k);
+                // An AI can't sit opposite an AI: such a change (built on an older seat map) isn't used.
+                if (w.changes[k] && w.changes[k].ai && opts.sides.some(o => String(o.id) !== String(k) && P.seats[o.id] && P.seats[o.id].ai)) w.hidden.add(k);
+                if (!w.hidden.has(k)) P.seats[k] = w.changes[k];
             }
             P.lastActionTime = t;
+            // Losses still waiting to be reported that this state shows after all are dropped.
+            if (P.lostIds.length) {
+                P.lostIds = P.lostIds.filter(([x]) => !shown.has(x));
+                P.lostKinds = [...new Set(P.lostIds.map(([, k]) => k))];
+                P.lostLineage = P.lostLineage.filter(([x]) => !shown.has(x));
+            }
             if (!boardPending()) showLost();
             if (confirmed.size && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
             update();
@@ -1737,12 +1777,17 @@
         // Writes a seat change. Returns false if it wasn't written (the board is read-only).
         function writeSeats(seats, kind = 'seats') {
             if (readOnly(true)) return false;
-            P.edited = opts.sides.filter(s => !sameSeat(seats[s.id], P.seats[s.id])).map(s => s.id);
-            P.seats = seats;
             // Built on our newest pending board write (a move or a reset, so it isn't undone and this write carries
             // it), if it was made on the board still shown; otherwise on the observed state (another state has loaded
             // since, and that board is the one in use).
             const carrier = [...P.sent].reverse().find(w => w.resets.size || carriesBoard(w));
+            // A reset of ours on its way that this write can't carry: wait, so the old board isn't written over it.
+            if (P.sent.some(w => w.resets.size) && !(carrier && carrier.resets.size && carrier.obsKey === P.obs.key)) {
+                notice("Your reset is still on its way. Try again in a moment");
+                return false;
+            }
+            P.edited = opts.sides.filter(s => !sameSeat(seats[s.id], P.seats[s.id])).map(s => s.id);
+            P.seats = seats;
             const base = (carrier && carrier.obsKey === P.obs.key ? carrier.data : P.obs.data) || opts.getState();
             const data = stamp({ ...base, seats }, kind);
             scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
@@ -1903,6 +1948,7 @@
         // --- Panel ---
         function notice(text) {
             P.noticeIds = new Map(); // a new notice isn't about earlier lost writes
+            P.noticeLineage = new Map();
             P.notice = text;
             clearTimeout(P.noticeTimer);
             P.noticeTimer = setTimeout(() => { P.notice = ''; update(); }, 3000);
@@ -2083,7 +2129,7 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, idleIn, mayMove, couldMove, busy: () => resetPending() || readOnly(false), obsKey: () => P.obs.key, notice, update, clickSeat, clickReset, clickAI };
+        const api = { build, stamp, load, idleIn, mayMove, couldMove, busy: () => resetPending() || readOnly(false), obsKey: () => P.obs.key, shown: id => P.lastShown.has(id), notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,

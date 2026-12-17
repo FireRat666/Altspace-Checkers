@@ -1467,6 +1467,62 @@
     };
     loadGameInfo();
 
+    // --- Shared internet time ---
+    // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
+    // compared with this device's clock directly. When the game loads it asks the internet for the time
+    // (firer.at first, then public time servers) and works out how far this device's clock is off:
+    // netNow() is the corrected time. If no source answers, netNow() is this device's own clock and
+    // NET_TIME.synced stays false; times saved by a player without the internet time aren't trusted either
+    // (the game then times things from when this device first saw them, as before). One check is shared by
+    // every FireRat game on the page.
+    const NET_TIME = (() => {
+        const w = typeof window !== 'undefined' ? window : {};
+        if (w.__firerNetTime) return w.__firerNetTime;
+        const clock = { offset: 0, synced: false, source: 'device' };
+        w.__firerNetTime = clock;
+        // Asks one source; returns how far this device's clock is behind it (ms), timed from the middle of
+        // the request.
+        const ask = async (url, read) => {
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+            try {
+                const t0 = Date.now();
+                const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+                const t1 = Date.now();
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const server = await read(res);
+                if (!Number.isFinite(server)) throw new Error('no time in the answer');
+                return server - (t0 + t1) / 2;
+            } finally { if (timer) clearTimeout(timer); }
+        };
+        const SOURCES = [
+            // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
+            // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
+            ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
+            // Public time servers that any website may ask.
+            ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['worldtimeapi.org', 'https://worldtimeapi.org/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }]
+        ];
+        clock.ready = (async () => {
+            if (typeof fetch !== 'function') return;
+            for (const [name, url, read] of SOURCES) {
+                try {
+                    const offset = await ask(url, read);
+                    if (Math.abs(offset) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.offset = offset;
+                    clock.synced = true;
+                    clock.source = name;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-offset)} ms off`);
+                    return;
+                } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
+            }
+            console.warn("No internet time: using this device's clock");
+        })();
+        return clock;
+    })();
+    const netNow = () => Date.now() + NET_TIME.offset;
+
     // --- Game panel: turn, seats, Reset and Mute, seat locking, and switching off when far away ---
     // The same code is in each of the two-player board games (it started in Chess). It uses the
     // game's own `config`, `sounds`, `MUTE_KEY`, `headTracker` and `localUid`.
@@ -1513,14 +1569,20 @@
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
         const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
-        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed on this
-        // device's clock from when the last action arrived here, because players' clocks can be minutes
-        // apart and lastActionTime comes from whoever wrote it.
+        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed by the internet
+        // time (netNow) from when the state was saved, when both this device and its writer had that time;
+        // otherwise on this device's clock from when the state arrived here, because players' clocks can be
+        // minutes apart and lastActionTime comes from whoever wrote it.
+        const idleAge = () => {
+            const d = P.obs.data;
+            if (NET_TIME.synced && d && d.netTime === true && d.lastActionTime > 0) return Math.max(0, netNow() - d.lastActionTime);
+            return Date.now() - P.obs.seenAt;
+        };
         // Not while a board write of ours is on its way: the turn shown then is our local one, not one
         // anyone has seen, so its idle time hasn't started.
         const idle = side => {
             if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.obs.key || boardPending()) return false;
-            return Date.now() - P.obs.seenAt > config.lockTimeout * 1000;
+            return idleAge() > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
         const isHost = () => {
@@ -1563,7 +1625,7 @@
         function carriesBoard(w) { return [...w.kinds.values()].some(isBoardKind); }
         function boardPending() { return P.sent.some(carriesBoard); }
         // A game state without what changes on every write (ids, times, seats): the position itself.
-        const boardSig = d => JSON.stringify(d || null, (k, v) => ['writeId', 'lastActionTime', 'seats', 'lastModified', 'at'].includes(k) ? undefined : v);
+        const boardSig = d => JSON.stringify(d || null, (k, v) => ['writeId', 'lastActionTime', 'netTime', 'seats', 'lastModified', 'at'].includes(k) ? undefined : v);
         function blankState() { try { return opts.blank ? opts.blank() : null; } catch (e) { return null; } }
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
@@ -1571,7 +1633,8 @@
             if (kind === 'move' && ((data.lastMove && data.lastMove.uid === 'ai') || (data.moveBy && data.moveBy.uid === 'ai'))) kind = 'aimove';
             const builtOn = data.writeId;
             data.seats = { ...P.seats };
-            data.lastActionTime = Date.now();
+            data.lastActionTime = netNow();
+            data.netTime = NET_TIME.synced; // whether lastActionTime is internet time (see idleAge)
             const writeId = Math.random().toString(36).slice(2, 10);
             data.writeId = writeId;
             P.data = data;
@@ -1823,7 +1886,7 @@
         function idleIn(side) {
             const seat = P.seats[side];
             if (!seat || seat.ai || !(config.lockTimeout > 0) || opts.turn() !== side || !P.obs.key || !present(seat.uid) || boardPending()) return Infinity;
-            return Math.max(0, config.lockTimeout * 1000 - (Date.now() - P.obs.seenAt));
+            return Math.max(0, config.lockTimeout * 1000 - idleAge());
         }
 
         // --- Rules ---

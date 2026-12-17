@@ -1503,7 +1503,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lastShown: new Set() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lastShown: new Set(), releaseLater: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1564,6 +1564,7 @@
         function boardPending() { return P.sent.some(carriesBoard); }
         // A game state without what changes on every write (ids, times, seats): the position itself.
         const boardSig = d => JSON.stringify(d || null, (k, v) => ['writeId', 'lastActionTime', 'seats', 'lastModified', 'at'].includes(k) ? undefined : v);
+        function blankState() { try { return opts.blank ? opts.blank() : null; } catch (e) { return null; } }
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
             if (P.nextKind) { kind = P.nextKind; P.nextKind = null; }
@@ -1598,7 +1599,8 @@
             }
             // Same move from the same position (e.g. PASS pressed again while the first is on its way): the echo
             // of either settles both. Not resets: two resets from one position are still two resets.
-            if (isBoardKind(kind) && kind !== 'reset') entry.sig = `${kind}|${boardSig(P.obs.data)}|${boardSig(data)}`;
+            // With nothing saved yet, the position is the opening one (opts.blank), as it is once a save of it arrives.
+            if (isBoardKind(kind) && kind !== 'reset') entry.sig = `${kind}|${boardSig(P.obs.data || blankState())}|${boardSig(data)}`;
             entry.timer = setTimeout(() => lost(entry), 5000);
             P.meta.set(writeId, entry);
             P.sent.push(entry);
@@ -1623,21 +1625,25 @@
             const heirs = P.sent.filter(w => w.contains.has(entry.id));
             if (heirs.length) {
                 for (const w of heirs) for (const [k, v] of entry.kinds) w.kinds.set(k, v);
+                P.lostLineage.push([entry.id, [...entry.kinds.keys()]]); // so a late echo of this one still takes back its part
                 return;
             }
             // A seat change that a pending write of ours also carries (a move made from that seat): that write
             // now carries it too, so it is settled with it, or reported with it if that write is lost.
             const sides = Object.keys(entry.changes);
             if (!isBoardKind(entry.kind) && entry.kinds.has(entry.id) && entry.kinds.size === 1 && sides.length) {
-                const carrier = P.sent.find(w => sides.every(s => s in w.changes && sameSeat(w.changes[s], entry.changes[s])));
+                // (by the seats it actually sent: a side it didn't change still went out as it was)
+                const carrier = P.sent.find(w => sides.every(s => sameSeat(((w.data && w.data.seats) || {})[s], entry.changes[s])));
                 if (carrier) { carrier.kinds.set(entry.id, entry.kind); return; }
             }
             for (const [id, kind] of entry.kinds) {
                 if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
                 P.lostIds.push([id, kind]);
+                const e = P.meta.get(id);
+                if (!isBoardKind(kind) && e && Object.keys(e.changes).length) P.lostChanges.push([id, { ...e.changes }]); // see load
             }
             P.lostLineage.push([entry.id, [...entry.kinds.keys()]]); // what a late echo of this write would show
-            if (!P.sent.length) restoreObserved();
+            if (!P.sent.length) { restoreObserved(); retryReleases(); }
             else if (!opts.optimistic || !boardPending()) showLost();
             // else: the board still shows a move of ours on its way; say so once it is back to a saved state
         }
@@ -1659,9 +1665,11 @@
             notice(P.lostKinds.map(k => LOST[k] || LOST.move).join(' / '));
             P.noticeIds = new Map(P.lostIds);
             P.noticeLineage = new Map(P.lostLineage);
+            P.noticeChanges = new Map(P.lostChanges);
             P.lostKinds = [];
             P.lostIds = [];
             P.lostLineage = [];
+            P.lostChanges = [];
         }
         // Call with every game state loaded from the space (after the game has loaded it).
         function load(data) {
@@ -1688,11 +1696,19 @@
             const resetSeq = Math.max(0, ...confirmed.values());
             // Our board writes made before a confirmed reset were on the replaced board: retired, without a notice,
             // also those whose own timers have run out but which a pending write still carries.
-            for (const e of P.meta.values()) if (isBoardKind(e.kind) && e.seq < resetSeq) shown.add(e.id);
+            // A seat change such a write made counts only if this state has that seat: else it stays on its way.
+            for (const e of P.meta.values()) {
+                if (!isBoardKind(e.kind) || e.seq >= resetSeq || shown.has(e.id)) continue;
+                if (!Object.keys(e.changes).length || keeps(e.changes, seats)) { shown.add(e.id); continue; }
+                e.kind = 'seats'; e.sig = null;
+                for (const c of P.meta.values()) if (c.kinds.has(e.id)) c.kinds.set(e.id, 'seats');
+            }
             const done = new Set(P.sent.filter(w => shown.has(w.id)).map(w => w.id));
             // Seat changes this state shows. A seat match settles only the seat change: a write that also carries
             // a move or a reset of ours not yet seen stays pending for that.
-            const settled = [...shown].map(x => P.meta.get(x)).filter(Boolean).map(e => ({ seq: e.seq, changes: { ...e.changes } }));
+            // (only the sides this state has as they set them: an older change since overwritten settles nothing)
+            const settled = [...shown].map(x => P.meta.get(x)).filter(Boolean)
+                .map(e => ({ seq: e.seq, changes: Object.fromEntries(Object.entries(e.changes).filter(([k, v]) => sameSeat(v, seats[k]))) }));
             for (const w of P.sent) {
                 if (done.has(w.id) || isBoardKind(w.kind) || !keeps(w.changes, seats)) continue;
                 settled.push({ seq: w.seq, changes: { ...w.changes } });
@@ -1719,8 +1735,11 @@
             if (!P.sent.length) P.meta.clear();
             // A write we said was lost has shown up after all: take that notice back.
             // A write we said was lost has shown up after all: take back what it carried; the rest of the notice stays.
-            if (id && (P.noticeIds.has(id) || P.noticeLineage.has(id))) {
-                const back = new Set([id, ...(P.noticeLineage.get(id) || []), ...(known ? known.contains : [])]);
+            // A lost seat or VS AI change that this state has anyway (whoever wrote it) is taken back too.
+            const seatBack = [...P.noticeChanges].filter(([, ch]) => keeps(ch, seats)).map(([x]) => x);
+            if ((id && (P.noticeIds.has(id) || P.noticeLineage.has(id))) || seatBack.length) {
+                const back = new Set(id && (P.noticeIds.has(id) || P.noticeLineage.has(id)) ? [id, ...(P.noticeLineage.get(id) || []), ...(known ? known.contains : [])] : []);
+                for (const x of seatBack) back.add(x);
                 const wasReset = [...back].some(x => P.noticeIds.get(x) === 'reset');
                 const left = [...P.noticeIds].filter(([x]) => !back.has(x));
                 const lineage = [...P.noticeLineage].filter(([x]) => !back.has(x));
@@ -1729,6 +1748,7 @@
                 if (text) notice(text); else P.notice = '';
                 P.noticeIds = new Map(left);
                 P.noticeLineage = new Map(lineage);
+                P.noticeChanges = new Map([...P.noticeChanges].filter(([x]) => !back.has(x)));
             }
             P.lastShown = shown;
             const t = (data && data.lastActionTime) || 0;
@@ -1761,11 +1781,13 @@
                 P.lostIds = P.lostIds.filter(([x]) => !shown.has(x));
                 P.lostKinds = [...new Set(P.lostIds.map(([, k]) => k))];
                 P.lostLineage = P.lostLineage.filter(([x]) => !shown.has(x));
+                P.lostChanges = P.lostChanges.filter(([x]) => P.lostIds.some(([y]) => y === x));
             }
             if (!boardPending()) showLost();
             if (confirmed.size && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
             update();
             checkAI();
+            retryReleases();
         }
         // True while the saved game can't be played here (opts.readOnly, e.g. it has another board size): only
         // Reset may write, so a seat change doesn't save this board over it.
@@ -1775,15 +1797,17 @@
             return true;
         }
         // Writes a seat change. Returns false if it wasn't written (the board is read-only).
-        function writeSeats(seats, kind = 'seats') {
-            if (readOnly(true)) return false;
+        function writeSeats(seats, kind = 'seats', quiet = false) {
+            if (readOnly(!quiet)) return false;
             // Built on our newest pending board write (a move or a reset, so it isn't undone and this write carries
             // it), if it was made on the board still shown; otherwise on the observed state (another state has loaded
             // since, and that board is the one in use).
             const carrier = [...P.sent].reverse().find(w => w.resets.size || carriesBoard(w));
-            // A reset of ours on its way that this write can't carry: wait, so the old board isn't written over it.
-            if (P.sent.some(w => w.resets.size) && !(carrier && carrier.resets.size && carrier.obsKey === P.obs.key)) {
-                notice("Your reset is still on its way. Try again in a moment");
+            // A move or reset of ours on its way that this write can't carry (another state has loaded since it was
+            // made, or a reset is older than the newest move): wait, so the board isn't written back over it.
+            const resetOut = P.sent.some(w => w.resets.size);
+            if ((carrier && carrier.obsKey !== P.obs.key) || (resetOut && !carrier.resets.size)) {
+                if (!quiet) notice(resetOut ? "Your reset is still on its way. Try again in a moment" : "Your move is still on its way. Try again in a moment");
                 return false;
             }
             P.edited = opts.sides.filter(s => !sameSeat(seats[s.id], P.seats[s.id])).map(s => s.id);
@@ -1949,9 +1973,11 @@
         function notice(text) {
             P.noticeIds = new Map(); // a new notice isn't about earlier lost writes
             P.noticeLineage = new Map();
+            P.noticeChanges = new Map();
             P.notice = text;
             clearTimeout(P.noticeTimer);
-            P.noticeTimer = setTimeout(() => { P.notice = ''; update(); }, 3000);
+            // Once it has gone, a late write coming back doesn't bring it back up.
+            P.noticeTimer = setTimeout(() => { P.notice = ''; P.noticeIds = new Map(); P.noticeLineage = new Map(); P.noticeChanges = new Map(); update(); }, 3000);
             update();
         }
         function seatText(side) {
@@ -2114,19 +2140,30 @@
         if (opts.ai) setInterval(checkAI, 2000); // a driver who left is replaced; a lost AI move is retried
         scene.On("user-joined", () => update());
         // Frees the seats of a player who leaves. Only one player still here (the lowest uid) writes it.
+        // If a write of ours that this can't be built on is still on its way, it is tried again once that settles
+        // (P.releaseLater), as long as the player is still away and still holds the seat.
+        // Returns false if it still has to be written.
+        function releaseSeatsOf(left, again = false) {
+            const m = me();
+            if (!m || m.uid === left || (again && present(left))) return true;
+            const held = opts.sides.filter(s => P.seats[s.id] && String(P.seats[s.id].uid) === left);
+            if (held.length === 0) return true;
+            const others = Object.keys(scene.users || {}).map(String).filter(x => x !== left);
+            if (!others.includes(m.uid)) others.push(m.uid);
+            if (others.sort()[0] !== m.uid) return true;
+            const seats = { ...P.seats };
+            for (const s of held) seats[s.id] = null;
+            return writeSeats(seats, 'seats', true);
+        }
+        function retryReleases() {
+            for (const uid of [...P.releaseLater]) if (releaseSeatsOf(uid, true)) P.releaseLater.delete(uid);
+        }
         scene.On("user-left", e => {
             const u = e && e.detail;
             const left = u && (u.uid ?? (u.user && u.user.uid));
-            const m = me();
-            if (!left || !m || m.uid === String(left)) return;
-            const held = opts.sides.filter(s => P.seats[s.id] && String(P.seats[s.id].uid) === String(left));
-            if (held.length === 0) return update();
-            const others = Object.keys(scene.users || {}).map(String).filter(x => x !== String(left));
-            if (!others.includes(m.uid)) others.push(m.uid);
-            if (others.sort()[0] !== m.uid) return update();
-            const seats = { ...P.seats };
-            for (const s of held) seats[s.id] = null;
-            writeSeats(seats);
+            if (!left) return;
+            if (!releaseSeatsOf(String(left))) P.releaseLater.add(String(left));
+            update();
         });
 
         const api = { build, stamp, load, idleIn, mayMove, couldMove, busy: () => resetPending() || readOnly(false), obsKey: () => P.obs.key, shown: id => P.lastShown.has(id), notice, update, clickSeat, clickReset, clickAI };

@@ -1480,13 +1480,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime3) return w.__firerNetTime3;
+        if (w.__firerNetTime4) return w.__firerNetTime4;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
         const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
         const listeners = new Set();
         clock.onChange = fn => { listeners.add(fn); };
         const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
-        w.__firerNetTime3 = clock;
+        w.__firerNetTime4 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -1531,22 +1531,28 @@
             return false;
         };
         let checking = true; // one lookup at a time, the first one included
-        let failures = 0, nextTry = 0;
-        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
-        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
-        setInterval(async () => {
-            if (checking) return;
-            if (clock.synced) {
-                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-                if (Math.abs(drift) < 2000) return;
-            } else if (mono() < nextTry) return;
+        let failures = 0;
+        const lookup = async () => {
             checking = true;
             const was = clock.synced;
-            try {
-                if (await calibrate()) failures = 0;
-                else { clock.synced = false; failed(); } // the old answer is dropped only now
-            } finally { checking = false; }
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
             if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
         }, 60000);
         return clock;
     })();
@@ -1590,7 +1596,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), keySeen: new Map(), obsCount: 0, lastShown: new Set(), releaseLater: new Set() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), receipts: new Map(), keySeen: new Map(), obsCount: 0, lastShown: new Set(), releaseLater: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1752,10 +1758,21 @@
                 // Its order (a late reset retires the moves before it) and, for a move, what it was (a retry of the
                 // same move that gets through takes this back).
                 P.lostInfo.push([id, { seq: e ? e.seq : 0, sig: e && e.sig ? e.sig : null, changes: e ? { ...e.changes } : {} }]);
-                // A lost reset that still shows up later says "Game reset" then, even after this notice has gone.
-                if (kind === 'reset') P.lateResets.set(id, steadyNow() + 30000);
             }
-            if (report.some(([, k]) => k === 'reset')) P.lateResets.set(entry.id, steadyNow() + 30000);
+            // A lost reset that still shows up later says "Game reset" then, even after this notice has gone: once,
+            // whichever write carrying it comes back first (one record for all of them).
+            const resetIds = report.filter(([, k]) => k === 'reset').map(([x]) => x);
+            if (resetIds.length) {
+                const rec = { until: steadyNow() + 30000 };
+                for (const x of [...resetIds, entry.id]) P.lateResets.set(x, rec);
+            }
+            // What a lost move was (its sig), kept for 30 s apart from the notice: if it shows up late, an equal retry
+            // of it still on its way is settled by it (see load).
+            const moveSigs = report.map(([x]) => P.meta.get(x)).filter(e => e && e.sig).map(e => e.sig);
+            if (moveSigs.length) {
+                const rec = { sigs: moveSigs, until: steadyNow() + 30000 };
+                for (const x of new Set([...report.map(([x]) => x), entry.id])) P.receipts.set(x, rec);
+            }
             P.lostLineage.push([entry.id, report.map(([x]) => x)]); // what a late echo of this write would show
             if (!P.sent.length) { restoreObserved(); retryReleases(); }
             else if (!opts.optimistic || !boardPending()) showLost();
@@ -1810,6 +1827,10 @@
             const sigs = new Set([...shown].map(x => P.meta.get(x)).filter(e => e && e.sig).map(e => e.sig));
             // Also of a move we said was lost (no longer tracked) that shows up after all: a retry of it settles too.
             if (id) for (const x of [id, ...(P.noticeLineage.get(id) || [])]) { const i = P.noticeInfo.get(x); if (i && i.sig) sigs.add(i.sig); }
+            // (also after that notice has gone: see P.receipts; a seat change is still only settled by its seat)
+            const nowR = steadyNow();
+            for (const [x, rec] of P.receipts) if (rec.until < nowR) P.receipts.delete(x);
+            if (id && P.receipts.has(id)) for (const g of P.receipts.get(id).sigs) sigs.add(g);
             // Writes whose board change this state shows, though a seat change of theirs is still on its way.
             const boardAck = new Set();
             // Also attempts whose own timers have run out but which a pending write still carries. The board change
@@ -1874,7 +1895,8 @@
             const sigBack = [...P.noticeInfo].filter(([x, i]) => i.sig && sigs.has(i.sig) && P.noticeIds.has(x) && keeps(i.changes || {}, seats)).map(([x]) => x);
             // A lost seat or VS AI change that a newer one of ours for the same seat has replaced (seen, or still on
             // its way): trying it again would undo the newer one, so its notice goes.
-            const newer = (x, k) => { const s = (P.noticeInfo.get(x) || {}).seq || 0; return settled.some(c => c.seq > s && k in c.changes) || P.sent.some(w => w.seq > s && k in w.changes); };
+            const newerSeq = (s, k) => settled.some(c => c.seq > s && k in c.changes) || P.sent.some(w => w.seq > s && k in w.changes);
+            const newer = (x, k) => newerSeq((P.noticeInfo.get(x) || {}).seq || 0, k);
             const supBack = [...P.noticeChanges].filter(([x, ch]) => Object.keys(ch).length && Object.keys(ch).every(k => newer(x, k))).map(([x]) => x);
             let lateReset = false;
             if ((id && (P.noticeIds.has(id) || P.noticeLineage.has(id))) || seatBack.length || sigBack.length || supBack.length) {
@@ -1884,8 +1906,9 @@
                 const wasReset = resets.length > 0;
                 // A late reset replaced the board our earlier lost moves were made on: their notices go too.
                 const resetSeq = Math.max(0, ...resets.map(x => (P.noticeInfo.get(x) || {}).seq || 0));
-                for (const [x, k] of P.noticeIds) if (isBoardKind(k) && k !== 'reset' && ((P.noticeInfo.get(x) || {}).seq || Infinity) < resetSeq) back.add(x);
-                for (const x of resets) P.lateResets.delete(x);
+                // (older lost resets too: the newer one replaced them)
+                for (const [x, k] of P.noticeIds) if (isBoardKind(k) && ((P.noticeInfo.get(x) || {}).seq || Infinity) < resetSeq) back.add(x);
+                for (const x of resets) { const rec = P.lateResets.get(x); if (rec) for (const [y, r] of P.lateResets) if (r === rec) P.lateResets.delete(y); }
                 lateReset = wasReset;
                 const left = [...P.noticeIds].filter(([x]) => !back.has(x));
                 const lineage = [...P.noticeLineage].filter(([x]) => !back.has(x));
@@ -1903,9 +1926,11 @@
             }
             // A reset of ours reported lost whose notice has gone, showing up now: say so once.
             const now = steadyNow();
-            for (const [x, until] of P.lateResets) if (until < now) P.lateResets.delete(x);
+            for (const [x, rec] of P.lateResets) if (rec.until < now || rec.used) P.lateResets.delete(x);
             if (id && P.lateResets.has(id)) {
-                P.lateResets.delete(id);
+                const rec = P.lateResets.get(id);
+                rec.used = true; // every write carrying it: done
+                for (const [x, r] of P.lateResets) if (r === rec) P.lateResets.delete(x);
                 if (!lateReset && !confirmed.size) { noticeAlso("Game reset"); if (opts.onSeats) opts.onSeats(); }
             }
             P.lastShown = new Set([...shown, ...boardAck]); // (api.shown: the board change is settled)
@@ -1934,6 +1959,9 @@
                 if (!w.hidden) w.hidden = new Set();
                 if (!known && !sameSeat(P.obs.seats[k], before[k]) && !sameSeat(P.obs.seats[k], w.changes[k])) w.hidden.add(k);
                 if (!known && fresh && w.idleClaims && w.idleClaims[k] && sameSeat(P.obs.seats[k], w.idleClaims[k])) w.hidden.add(k);
+                // Someone else in that seat here, other than the idle player our claim replaces (also in a state of
+                // ours): they are shown, so the seat isn't taken for ours (clicking it acts on them, not on us).
+                if (w.changes[k] && P.obs.seats[k] && !sameSeat(P.obs.seats[k], w.changes[k]) && !(known && w.idleClaims && w.idleClaims[k] && sameSeat(P.obs.seats[k], w.idleClaims[k]))) w.hidden.add(k);
                 // An AI can't sit opposite an AI: such a change (built on an older seat map) isn't used.
                 if (w.changes[k] && w.changes[k].ai && opts.sides.some(o => String(o.id) !== String(k) && P.seats[o.id] && P.seats[o.id].ai)) w.hidden.add(k);
                 if (!w.hidden.has(k)) P.seats[k] = w.changes[k];
@@ -1941,7 +1969,10 @@
             P.lastActionTime = t;
             // Losses still waiting to be reported that this state shows after all are dropped.
             if (P.lostIds.length) {
-                P.lostIds = P.lostIds.filter(([x]) => !shown.has(x));
+                // (also those a newer seat change of ours for the same seat has replaced, as for the notice)
+                const lostSeq = new Map(P.lostInfo.map(([x, i]) => [x, i.seq || 0]));
+                const replaced = new Set(P.lostChanges.filter(([x, ch]) => Object.keys(ch).length && Object.keys(ch).every(k => newerSeq(lostSeq.get(x) || 0, k))).map(([x]) => x));
+                P.lostIds = P.lostIds.filter(([x]) => !shown.has(x) && !replaced.has(x));
                 P.lostKinds = [...new Set(P.lostIds.map(([, k]) => k))];
                 P.lostLineage = P.lostLineage.filter(([x]) => !shown.has(x));
                 P.lostChanges = P.lostChanges.filter(([x]) => P.lostIds.some(([y]) => y === x));
@@ -2339,6 +2370,12 @@
             const left = u && (u.uid ?? (u.user && u.user.uid));
             if (!left) return;
             if (!releaseSeatsOf(String(left))) P.releaseLater.add(String(left));
+            // Also any other seat whose player is gone (a release that whoever left before couldn't finish):
+            // every client tries these, so they don't wait on one that has left.
+            for (const side of opts.sides) {
+                const seat = P.seats[side.id];
+                if (seat && !seat.ai && String(seat.uid) !== String(left) && !present(seat.uid) && !releaseSeatsOf(String(seat.uid), true)) P.releaseLater.add(String(seat.uid));
+            }
             update();
         });
 

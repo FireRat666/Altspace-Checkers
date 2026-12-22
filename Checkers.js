@@ -1645,6 +1645,8 @@
         //    move contains our earlier moves since the board was last loaded.
         const isBoardKind = kind => kind === 'move' || kind === 'aimove' || kind === 'reset' || kind === 'dead';
         const sameSeat = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
+        // The same occupant (the same person, or an AI), whatever their settings (e.g. the AI's level).
+        const sameOccupant = (a, b) => !!a && !!b && (a.ai ? !!b.ai : (!b.ai && String(a.uid) === String(b.uid)));
         // The sides whose seat in `seats` differs from the observed seats, with their new seat.
         // `edited`: sides the write itself set, kept as changes even where they match the observed seat (a
         // release of a seat whose claim is still on its way must be seen as that seat empty).
@@ -1706,7 +1708,10 @@
             // With nothing saved yet, the position is the opening one (opts.blank), as it is once a save of it arrives.
             // Where the board changes before the write goes out (opts.optimistic), the position is the one shown
             // when the move was made (e.g. the start of a Checkers jump), else the saved one.
-            if (isBoardKind(kind) && kind !== 'reset') entry.sig = `${kind}|${(opts.optimistic ? beforeSig : P.obs.sig) || boardSig(blankState())}|${boardSig(data)}`;
+            if (isBoardKind(kind) && kind !== 'reset') {
+                entry.from = (opts.optimistic ? beforeSig : P.obs.sig) || boardSig(blankState()); // the position it was made from
+                entry.sig = `${kind}|${entry.from}|${boardSig(data)}`;
+            }
             entry.timer = setTimeout(() => lost(entry), 5000);
             P.meta.set(writeId, entry);
             P.sent.push(entry);
@@ -1715,12 +1720,44 @@
         }
         const LOST = {
             move: "Your move didn't go through: someone else wrote at the same moment. Make it again",
+            moved: "Your move didn't go through: someone else wrote at the same moment, and the game has changed since",
             aimove: "The AI's move didn't go through. It will move again",
             reset: "The reset didn't go through. Press Reset again",
             dead: "Marking those stones didn't go through. Click them again",
             seats: "Your seat change didn't go through. Try again",
             ai: "The VS AI change didn't go through. Press VS AI again"
         };
+        // The notice lines for lost writes ([id, kind] pairs, their P.noticeInfo-style info). "Make it again" only
+        // if the game is (back) where a lost move was made from: else the position has changed (someone else's
+        // move), and that move may not even be possible now.
+        function lostTexts(ids, info, here = P.obs.sig) {
+            const at = here || boardSig(blankState());
+            ids = [...ids];
+            info = new Map(info);
+            const replay = ids.some(([x, k]) => k === 'move' && (!info.get(x) || !info.get(x).from || info.get(x).from === at));
+            return [...new Set(ids.map(([, k]) => k))].map(k => (k === 'move' && !replay ? LOST.moved : LOST[k]) || LOST.move);
+        }
+        // A lost seat change whose every side a newer seat change of ours, still on its way, changes again is not
+        // reported: it goes with those writes instead (reported with them if they are lost too, settled with them).
+        function handOn(id, kind, seq, ch) {
+            const sides = Object.keys(ch || {});
+            const newer = P.sent.filter(w => (w.seq || 0) > (seq || 0) && sides.some(s => s in w.changes));
+            if (!sides.length || !sides.every(s => newer.some(w => s in w.changes))) return false;
+            for (const w of newer) w.kinds.set(id, kind);
+            return true;
+        }
+        // The same for a loss waiting to be shown (by what P.lostInfo kept of it).
+        function handOnLost(id, kind) {
+            if (isBoardKind(kind)) return false;
+            const i = (P.lostInfo.find(([x]) => x === id) || [])[1] || {};
+            return handOn(id, kind, i.seq, i.changes);
+        }
+        function dropLost(keep) {
+            P.lostIds = P.lostIds.filter(([x]) => keep(x));
+            P.lostKinds = [...new Set(P.lostIds.map(([, k]) => k))];
+            P.lostChanges = P.lostChanges.filter(([x]) => P.lostIds.some(([y]) => y === x));
+            P.lostInfo = P.lostInfo.filter(([x]) => P.lostIds.some(([y]) => y === x));
+        }
         // A write that never showed up in the space within 5 seconds.
         function lost(entry) {
             const k = P.sent.indexOf(entry);
@@ -1746,9 +1783,16 @@
                     // (by the seats it actually sent: a side it didn't change still went out as it was)
                     const carrier = P.sent.find(w => sides.every(s => sameSeat(((w.data && w.data.seats) || {})[s], ch[s])));
                     if (carrier) { carrier.kinds.set(id, kind); continue; }
+                    if (handOn(id, kind, e ? e.seq : 0, ch)) continue;
                 }
                 report.push([id, kind]);
             }
+            // Of two lost seat changes, one changing again every side the other changed, only the newer is reported.
+            const chOf = x => (P.meta.get(x) || {}).changes || {};
+            const seqOf = x => (P.meta.get(x) || {}).seq || 0;
+            const obsolete = ([id, kind]) => !isBoardKind(kind) && Object.keys(chOf(id)).length && Object.keys(chOf(id))
+                .every(s => report.some(([y, k]) => y !== id && !isBoardKind(k) && seqOf(y) > seqOf(id) && s in chOf(y)));
+            report.splice(0, report.length, ...report.filter(r => !obsolete(r)));
             if (!report.length && entry.kinds.size) return; // all handed on
             for (const [id, kind] of report) {
                 if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
@@ -1757,7 +1801,7 @@
                 if (!isBoardKind(kind) && e && Object.keys(e.changes).length) P.lostChanges.push([id, { ...e.changes }]); // see load
                 // Its order (a late reset retires the moves before it) and, for a move, what it was (a retry of the
                 // same move that gets through takes this back).
-                P.lostInfo.push([id, { seq: e ? e.seq : 0, sig: e && e.sig ? e.sig : null, changes: e ? { ...e.changes } : {} }]);
+                P.lostInfo.push([id, { seq: e ? e.seq : 0, sig: e && e.sig ? e.sig : null, from: e && e.from ? e.from : null, changes: e ? { ...e.changes } : {} }]);
             }
             // A lost reset that still shows up later says "Game reset" then, even after this notice has gone: once,
             // whichever write carrying it comes back first (one record for all of them).
@@ -1765,6 +1809,8 @@
             if (resetIds.length) {
                 const rec = { until: steadyNow() + 30000 };
                 for (const x of [...resetIds, entry.id]) P.lateResets.set(x, rec);
+                // (and every write of ours in between that carried it on, e.g. B in A -> B -> this one)
+                for (const e of P.meta.values()) if (resetIds.some(r => e.resets.has(r) || e.contains.has(r))) P.lateResets.set(e.id, rec);
             }
             // What a lost move was (its sig), kept for 30 s apart from the notice: if it shows up late, an equal retry
             // of it still on its way is settled by it (see load).
@@ -1794,12 +1840,14 @@
         // back if one of them shows up after all (see load).
         // A loss notice still up is added to, so a late echo of an earlier write still takes back only its part.
         function showLost() {
+            // (a seat change replaced meanwhile by a newer one of ours, still on its way, isn't shown: see handOn)
+            if (P.lostIds.some(([x, k]) => handOnLost(x, k))) { const gone = new Set(P.lostIds.filter(([x]) => P.sent.some(w => w.kinds.has(x))).map(([x]) => x)); dropLost(x => !gone.has(x)); }
             if (!P.lostKinds.length) return;
             const ids = new Map([...P.noticeIds, ...P.lostIds]);
             const lineage = new Map([...P.noticeLineage, ...P.lostLineage]);
             const changes = new Map([...P.noticeChanges, ...P.lostChanges]);
             const info = new Map([...P.noticeInfo, ...P.lostInfo]);
-            notice([...new Set(ids.values())].map(k => LOST[k] || LOST.move).join(' / '));
+            notice(lostTexts(ids, info).join(' / '));
             P.noticeIds = ids;
             P.noticeLineage = lineage;
             P.noticeChanges = changes;
@@ -1877,6 +1925,8 @@
                 for (const c of settled) if (c.seq > w.seq) for (const k of Object.keys(c.changes)) delete w.changes[k];
                 if (!isBoardKind(w.kind) && had && !Object.keys(w.changes).length) shown.add(w.id);
             }
+            // (also those whose own timers have run out, carried on by another write: see handOn)
+            for (const e of P.meta.values()) if (!isBoardKind(e.kind) && !P.sent.includes(e) && Object.keys(e.changes).length && Object.keys(e.changes).every(k => settled.some(c => c.seq > e.seq && k in c.changes))) shown.add(e.id);
             // Drop what is now settled from every write that carries it.
             for (const e of P.meta.values()) {
                 for (const x of shown) e.kinds.delete(x);
@@ -1914,9 +1964,8 @@
                 const lineage = [...P.noticeLineage].filter(([x]) => !back.has(x));
                 const changes = [...P.noticeChanges].filter(([x]) => !back.has(x));
                 const info = [...P.noticeInfo].filter(([x]) => !back.has(x));
-                const kinds = [...new Set(left.map(([, k]) => k))];
                 // (a reset we said was lost changes the board when it shows up, on every board)
-                const text = [wasReset ? "Game reset" : '', ...kinds.map(k => LOST[k] || LOST.move)].filter(Boolean).join(' / ');
+                const text = [wasReset ? "Game reset" : '', ...lostTexts(left, info, data ? boardSig(data) : null)].filter(Boolean).join(' / ');
                 if (text) notice(text); else P.notice = '';
                 // (after notice(), which starts a new notice with none of these)
                 P.noticeIds = new Map(left);
@@ -1961,7 +2010,9 @@
                 if (!known && fresh && w.idleClaims && w.idleClaims[k] && sameSeat(P.obs.seats[k], w.idleClaims[k])) w.hidden.add(k);
                 // Someone else in that seat here, other than the idle player our claim replaces (also in a state of
                 // ours): they are shown, so the seat isn't taken for ours (clicking it acts on them, not on us).
-                if (w.changes[k] && P.obs.seats[k] && !sameSeat(P.obs.seats[k], w.changes[k]) && !(known && w.idleClaims && w.idleClaims[k] && sameSeat(P.obs.seats[k], w.idleClaims[k]))) w.hidden.add(k);
+                if (w.changes[k] && P.obs.seats[k] && !sameSeat(P.obs.seats[k], w.changes[k]) && !(known && w.idleClaims && w.idleClaims[k] && sameSeat(P.obs.seats[k], w.idleClaims[k])) &&
+                    // (an older echo of ours, with the setting we had sent then, isn't someone else: our newer one shows)
+                    !(known && (w.seq || 0) > (known.seq || 0) && sameSeat(P.obs.seats[k], ((known.data && known.data.seats) || {})[k]) && sameOccupant(P.obs.seats[k], w.changes[k]))) w.hidden.add(k);
                 // An AI can't sit opposite an AI: such a change (built on an older seat map) isn't used.
                 if (w.changes[k] && w.changes[k].ai && opts.sides.some(o => String(o.id) !== String(k) && P.seats[o.id] && P.seats[o.id].ai)) w.hidden.add(k);
                 if (!w.hidden.has(k)) P.seats[k] = w.changes[k];
@@ -1969,6 +2020,8 @@
             P.lastActionTime = t;
             // Losses still waiting to be reported that this state shows after all are dropped.
             if (P.lostIds.length) {
+                // Those a newer seat change of ours still on its way replaces go with it (see handOn).
+                if (P.lostIds.some(([x, k]) => handOnLost(x, k))) { const gone = new Set(P.lostIds.filter(([x]) => P.sent.some(w => w.kinds.has(x))).map(([x]) => x)); dropLost(x => !gone.has(x)); }
                 // (also those a newer seat change of ours for the same seat has replaced, as for the notice)
                 const lostSeq = new Map(P.lostInfo.map(([x, i]) => [x, i.seq || 0]));
                 const replaced = new Set(P.lostChanges.filter(([x, ch]) => Object.keys(ch).length && Object.keys(ch).every(k => newerSeq(lostSeq.get(x) || 0, k))).map(([x]) => x));
@@ -2173,7 +2226,7 @@
         // its own part).
         function noticeAlso(text) {
             const kept = [P.noticeIds, P.noticeLineage, P.noticeChanges, P.noticeInfo];
-            notice([text, ...[...new Set(P.noticeIds.values())].map(k => LOST[k] || LOST.move)].join(' / '));
+            notice([text, ...lostTexts(P.noticeIds, P.noticeInfo)].join(' / '));
             [P.noticeIds, P.noticeLineage, P.noticeChanges, P.noticeInfo] = kept;
         }
         function notice(text) {
@@ -2369,6 +2422,9 @@
             const u = e && e.detail;
             const left = u && (u.uid ?? (u.user && u.user.uid));
             if (!left) return;
+            // (only when whoever left had a seat here: a departure that changes nothing on this board writes nothing)
+            const hadSeat = opts.sides.some(side => { const s = P.seats[side.id]; return s && !s.ai && String(s.uid) === String(left); });
+            if (!hadSeat) { update(); return; }
             if (!releaseSeatsOf(String(left))) P.releaseLater.add(String(left));
             // Also any other seat whose player is gone (a release that whoever left before couldn't finish):
             // every client tries these, so they don't wait on one that has left.

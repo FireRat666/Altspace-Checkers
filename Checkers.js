@@ -488,6 +488,7 @@
     }
 
     const state = {
+        shown: false, // whether the board exists: it is deleted while the player is far away
         tiles: {},
         pieces: {},
         selectedSquare: null,
@@ -500,10 +501,8 @@
     };
     state.offset = (state.boardSize * state.tileSize) / 2 - (state.tileSize / 2);
 
-    async function initializeBoard() {
-        // Ensure we have a valid user before proceeding with state logic if possible,
-        // though we mainly need it for getSpaceStateValue later.
-
+    // The board (not the panel), built whenever the player comes near: see createGamePanel.
+    async function buildBoard() {
         state.boardRoot = await new BS.GameObject("CheckersBoardRoot");
 
         let rootTrans = state.boardRoot.GetComponent(BS.ComponentType.Transform);
@@ -527,7 +526,9 @@
 
         if (!config.hideBoard) await createBoardFrame();
         await generateTiles();
+    }
 
+    async function initializeBoard() {
         const startBoard = JSON.stringify(checkersGame.createInitialBoard());
         panel = createGamePanel({
             optimistic: true, // the board changes before the write goes out
@@ -548,7 +549,15 @@
             },
             title: "Checkers",
             key: `checkers_game_${config.instance}`,
-            root: state.boardRoot,
+            root: () => state.boardRoot,
+            buildBoard,
+            clearBoard: () => {
+                state.boardRoot = state.piecesRoot = state.selectedSquare = null;
+                state.tiles = {};
+                state.pieces = {};
+            },
+            redraw: async () => { await syncBoard(); clearSelection(); },
+            drawn: () => redrawing,
             centre: config.boardPosition,
             sides: [
                 { id: 'red', label: 'RED', bg: '#c62828', fg: '#ffffff' },
@@ -568,9 +577,9 @@
             position: [0, 1, 0],
             scale: 0.24
         });
-        await panel.build();
 
         setupGameListeners();
+        await panel.start();
     }
 
     // A wooden frame round the squares, a little higher than them.
@@ -633,7 +642,6 @@
         }
         
         await Promise.all(promises);
-        await syncBoard();
     }
 
     async function createBanterObject(name, parent, posLocal, colorHex, geometryType, dims, hasCollider = false, opacity = 1.0, isTile = false) {
@@ -797,10 +805,10 @@
     function syncBoard() {
         soundForState();
         redrawAgain = true;
-        if (!redrawing) {
+        if (!redrawing && state.shown) { // (no board while the player is far away: it is drawn when it is built again)
             redrawing = (async () => {
                 try {
-                    while (redrawAgain) {
+                    while (redrawAgain && state.shown) {
                         redrawAgain = false;
                         await renderBoard();
                         updateTurnBoard();
@@ -1569,13 +1577,13 @@
     // `lockTimeout` seconds. Unclaimed sides can be moved by anyone. While a game is under way only
     // its seated players (or the space host) can reset it, unless a seat is empty or idle.
     //
-    // Switching off: beyond `cullDistance` metres the game's root object is shrunk to nothing, and it
-    // grows back on return. The panel isn't removed and built again (the app doesn't free everything
-    // a deleted UI panel used, so that leaked memory each time), nor switched off (a BanterUI panel
-    // loses its contents when switched off). Moves made meanwhile still arrive.
+    // Far away: beyond `cullDistance` metres the board and the panel are deleted, and built again on
+    // return, so a game nobody is near costs next to nothing. They are never shrunk to nothing instead:
+    // the SDK drops a panel whose scale is 0. Moves made meanwhile still arrive, and the players' seats,
+    // the AI and the sounds don't need the board.
     //
     // opts: {
-    //   title, key (space state key), root (GameObject), centre (world Vector3),
+    //   title, key (space state key), centre (world Vector3),
     //   sides: [{ id, label, bg, fg }]   id = the side value the game uses for turns,
     //   turn(): side id whose turn it is, or null when the game is over,
     //   status(): text for the header,
@@ -1596,7 +1604,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), receipts: new Map(), keySeen: new Map(), obsCount: 0, lastShown: new Set(), releaseLater: new Set() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), receipts: new Map(), keySeen: new Map(), obsCount: 0, lastShown: new Set(), releaseLater: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -2285,7 +2293,7 @@
                 const base = opts.scale || 0.24;
                 const obj = await new BS.GameObject({
                     name: opts.title + "_Panel",
-                    parent: opts.root,
+                    parent: opts.root(),
                     localPosition: v3(pos),
                     localEulerAngles: v3(config.scoreboardRotation || [0, 0, 0]),
                     localScale: new BS.Vector3(base * mul[0], base * mul[1], base * mul[2])
@@ -2294,7 +2302,7 @@
                 bb.enableXAxis = false;
                 const panel = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(650, 270), false));
                 const clear = { backgroundColor: 'rgba(0,0,0,0)' };
-                const rootEl = panel.CreateVisualElement();
+                const rootEl = P.rootEl = panel.CreateVisualElement();
                 await rootEl.Async();
                 rootEl.SetStyles({
                     backgroundColor: 'rgba(15, 18, 26, 0.94)', display: 'flex', flexDirection: 'column',
@@ -2339,7 +2347,7 @@
                         await gameInfo.attach({
                             panel, root: rootEl, header, anchor: obj,
                             anchorScale: base * mul[0] * rootScale,
-                            mount: { parent: opts.root, position: Array.isArray(pos) ? pos : [pos.x, pos.y, pos.z], parentScale: rootScale },
+                            mount: { parent: opts.root(), position: Array.isArray(pos) ? pos : [pos.x, pos.y, pos.z], parentScale: rootScale },
                             game: opts.title, guideUrl: GUIDE_URL
                         });
                     } catch (e) { console.log(opts.title + ': could not add the info button: ' + (e && e.message || e)); }
@@ -2375,27 +2383,101 @@
             return P.building;
         }
 
-        // --- Switching off when far away ---
-        function setCulled(culled) {
-            P.culled = culled;
+        // Deletes an object and everything in it. The SDK's page takes only the object itself off its list and
+        // keeps all its children, so without this the list would grow with every rebuild.
+        function destroyTree(obj) {
             try {
-                opts.root.GetComponent(BS.ComponentType.Transform).localScale = culled ? new BS.Vector3(0, 0, 0) : config.boardScale;
-            } catch (e) { console.warn(opts.title + ": could not switch the game on/off", e); }
-            if (!culled) update();
+                const inside = new Map(); // each object's children
+                for (const o of Object.values(obj.scene.objects)) {
+                    const id = String(o.parent);
+                    if (inside.has(id)) inside.get(id).push(o);
+                    else inside.set(id, [o]);
+                }
+                const forget = parent => {
+                    const id = String(parent.unityId);
+                    const children = parent.unityId ? inside.get(id) : null;
+                    if (!children) return;
+                    inside.delete(id);
+                    for (const o of children) {
+                        forget(o);
+                        o.Destroy(true); // off the page's list only: Unity deletes it along with obj
+                    }
+                };
+                forget(obj);
+            } catch (e) { console.warn("Could not clear a deleted object's children", e); }
+            obj.Destroy();
         }
-        function checkDistance() {
+
+        // --- Deleting the board when far away ---
+        // Builds the board and the panel, and draws the game as it is now.
+        async function showGame() {
+            try {
+                await opts.buildBoard();
+                state.shown = true;
+                P.culled = false;
+                await opts.redraw();
+                await build();
+            } catch (e) {
+                retryAt = steadyNow() + 10000;
+                await deleteGame(); // whatever was built of it
+                throw e;
+            }
+            update();
+        }
+        // Deletes them. Nothing is drawn any more from the moment `state.shown` is false; what is already
+        // being drawn or built finishes first, so no piece is left behind without its board.
+        async function deleteGame() {
+            state.shown = false;
+            P.culled = true;
+            await Promise.race([Promise.allSettled([P.building, opts.drawn()]), new Promise(r => setTimeout(r, 8000))]);
+            const rootEl = P.rootEl;
+            P.ui = P.rootEl = null;
+            // The panel's elements go before its object: deleting only the object leaves them all in the
+            // page's list of elements, which would grow with every rebuild.
+            if (rootEl) {
+                try { rootEl.Destroy(); } catch (e) { console.warn(opts.title + ": could not delete the panel", e); }
+                await new Promise(r => setTimeout(r, 60));
+            }
+            const root = opts.root();
+            opts.clearBoard();
+            if (root) destroyTree(root);
+        }
+        function distance() {
             const head = headTracker();
             const p = head.markerPos || head.posePos;
             const c = opts.centre;
-            if (!p || !c) return; // position not known yet (it arrives once the player moves)
-            const d = Math.hypot(p.x - c.x, p.y - c.y, p.z - c.z);
-            // Off past cullDistance, on again a metre inside it, so it doesn't flicker at the edge.
+            return p && c ? Math.hypot(p.x - c.x, p.y - c.y, p.z - c.z) : null; // null: not known yet
+        }
+        let changing = false; // one change at a time: a player may turn round while the board is being built
+        let retryAt = 0;
+        async function checkDistance() {
+            const d = distance();
+            if (changing || d === null || steadyNow() < retryAt) return;
+            // Deleted past cullDistance, built again a metre inside it, so it doesn't flicker at the edge.
             const off = P.culled ? d > config.cullDistance - 1 : d > config.cullDistance;
-            if (off !== P.culled) setCulled(off);
+            if (off === P.culled) return;
+            changing = true;
+            try { await (off ? deleteGame() : showGame()); }
+            catch (e) { console.warn(opts.title + ": could not build or delete the board", e); }
+            finally { changing = false; }
+        }
+        // Shows the game for the first time, unless the player is far from it. Their position can take a
+        // moment to arrive; if it doesn't, the game is shown anyway.
+        async function start() {
+            if (config.cullDistance > 0) {
+                for (let i = 0; i < 20 && distance() === null; i++) await new Promise(r => setTimeout(r, 250));
+                setInterval(checkDistance, 1000);
+                if (distance() > config.cullDistance) return;
+            }
+            changing = true;
+            try { await showGame(); }
+            catch (e) {
+                console.error(opts.title + ": could not build the board", e);
+                if (!(config.cullDistance > 0)) setTimeout(() => showGame().catch(err => console.error(opts.title + ": could not build the board", err)), 10000);
+            } finally { changing = false; }
         }
 
         // --- Start ---
-        if (config.cullDistance > 0) setInterval(checkDistance, 1000);
         setInterval(update, 10000); // so idle and departed players show up
         if (opts.ai) setInterval(checkAI, 2000); // a driver who left is replaced; a lost AI move is retried
         scene.On("user-joined", () => update());
@@ -2440,7 +2522,7 @@
         const onClock = () => { update(); if (opts.onClock) opts.onClock(); };
         NET_TIME.ready.then(onClock);
         NET_TIME.onChange(onClock);
-        const api = { build, stamp, load, idleIn, mayMove, couldMove, busy: () => resetPending() || readOnly(false), obsKey: () => P.obs.key, shown: id => P.lastShown.has(id), notice, update, clickSeat, clickReset, clickAI };
+        const api = { start, stamp, load, idleIn, mayMove, couldMove, busy: () => resetPending() || readOnly(false), obsKey: () => P.obs.key, shown: id => P.lastShown.has(id), notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,

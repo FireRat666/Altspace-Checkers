@@ -620,7 +620,8 @@
                     const squareId = rowColToSquare(row, col);
                     const isDark = (row + col) % 2 === 1;
 
-                    const xPos = (col * size) - state.offset;
+                    // The first column is on Red's left, so each player's near left square is dark. Banter's space is left-handed: looking towards -z, as Red does, left is +x.
+                    const xPos = state.offset - (col * size);
                     const zPos = (row * size) - state.offset;
 
                     const tile = await createBanterObject(
@@ -695,7 +696,7 @@
     function getSquarePos(squareId) {
         const [row, col] = squareToRowCol(squareId);
         const size = state.tileSize;
-        const xPos = (col * size) - state.offset;
+        const xPos = state.offset - (col * size);
         const zPos = (row * size) - state.offset;
         return new BS.Vector3(xPos, 0, zPos);
     }

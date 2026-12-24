@@ -380,9 +380,14 @@
             transform.localPosition = new BS.Vector3(0, -0.05, 0); // Flush with 0
         }
 
-        window.addEventListener("bs-loaded", async () => {
+        // bs-loaded may have fired before this script ran: then build the floor now (as Rummy 10 does)
+        if (window.BS) {
             createFloor();
-        });
+        } else {
+            window.addEventListener("bs-loaded", async () => {
+                createFloor();
+            });
+        }
     </script>
     <!-- 
        Checkers embed

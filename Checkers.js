@@ -30,9 +30,9 @@
     const parseVector3 = (str, defaultVal) => {
         if (!str) return defaultVal;
         const s = str.trim();
-        if (s.includes(' ')) {
-            const parts = s.split(' ').map(Number);
-            if (parts.length === 3) return [parts[0], parts[1], parts[2]];
+        if (/\s/.test(s)) {
+            const parts = s.split(/\s+/).map(Number); // (any run of spaces between the numbers)
+            if (parts.length === 3 && parts.slice(0, 3).every(Number.isFinite)) return [parts[0], parts[1], parts[2]];
         } else {
             const val = parseFloat(s);
             if (!isNaN(val)) return [val, val, val];
@@ -112,11 +112,11 @@
 
             for (const key of keys) {
                 const val = getFromURL(key);
-                if (val !== null) return val;
+                if (val !== null && val.trim() !== '') return val.trim(); // (an empty setting keeps the default)
             }
             for (const key of keys) {
                 const val = getFromScriptTag(key);
-                if (val !== null) return val;
+                if (val !== null && val.trim() !== '') return val.trim(); // (an empty setting keeps the default)
             }
 
             return defaultValue;
@@ -542,6 +542,7 @@
                 let data = null;
                 try { data = val ? JSON.parse(val) : null; } catch (e) { console.error(e); }
                 rollingBack = true;
+                state.syncingId = null; // (nothing of ours is on its way to wait for)
                 loadLastMove(data);
                 if (data) checkersGame.loadBoardState(data); else checkersGame.reset();
                 panel.load(data);
@@ -826,6 +827,28 @@
         return redrawing;
     }
 
+    // Deletes a piece and the model objects in it (the SDK's page would keep the children on its list;
+    // see destroyTree in the panel).
+    function destroyPiece(obj) {
+        try {
+            const inside = new Map();
+            for (const o of Object.values(obj.scene.objects)) {
+                const id = String(o.parent);
+                if (inside.has(id)) inside.get(id).push(o);
+                else inside.set(id, [o]);
+            }
+            const forget = parent => {
+                const id = String(parent.unityId);
+                const children = parent.unityId ? inside.get(id) : null;
+                if (!children) return;
+                inside.delete(id);
+                for (const o of children) { forget(o); o.Destroy(true); }
+            };
+            forget(obj);
+        } catch (e) { console.warn("Could not clear a deleted piece's children", e); }
+        obj.Destroy();
+    }
+
     async function renderBoard() {
         console.log("Syncing board...");
         const gen = drawGen;
@@ -870,7 +893,7 @@
             } else {
                 // Piece needs to be removed (captured or moved)
                 if (piece && !piece.destroyed) {
-                    piece.Destroy();
+                    destroyPiece(piece);
                 }
             }
         }
@@ -880,7 +903,7 @@
         for (const [squareId, pieceChar] of Object.entries(targetPieces)) {
             creationPromises.push((async () => {
                 const piece = await createPiece(pieceChar, squareId, state.piecesRoot);
-                if (piece && gen !== drawGen) { try { piece.Destroy(); } catch (e) { } return; }
+                if (piece && gen !== drawGen) { try { destroyPiece(piece); } catch (e) { } return; }
                 if (piece) {
                     newPieces[squareId] = piece;
                 }
@@ -1086,10 +1109,13 @@
         if (!changes.length) return;
         const all = b => b.flat().filter(v => v);
         if (JSON.stringify(next.board) === JSON.stringify(checkersGame.createInitialBoard())) return playSound('reset');
-        const kings = b => all(b).filter(v => v === 'R' || v === 'B').length;
-        if (all(next.board).length < all(prev.board).length) playSound('capture');
-        else if (kings(next.board) > kings(prev.board)) playSound('king');
-        else playSound('move');
+        // Crowned: one colour has more kings (counted per colour, so a capture of a king can't hide it)
+        const kings = (b, k) => all(b).filter(v => v === k).length;
+        const crowned = ['R', 'B'].some(k => kings(next.board, k) > kings(prev.board, k));
+        const captured = all(next.board).length < all(prev.board).length;
+        if (captured) playSound('capture');
+        if (crowned) playSound('king', captured ? 250 : 0);
+        if (!captured && !crowned) playSound('move');
         if (next.winner && !prev.winner) playSound('win', 400);
     }
 
@@ -1288,10 +1314,11 @@
     function handleSquareClick(squareId) {
         const game = checkersGame;
         if (game.winner) return; // Game is over, do nothing
+        if (syncLocked()) return; // our last move is still on its way
         if (turnOnCooldown(game.currentPlayer)) return; // (first: mayMove may take an idle seat, which only the move should write)
         // Picking a piece only checks; the seat is taken (mayMove) by the move itself, so a click that
         // makes no move doesn't leave this player seated here alone.
-        if (!panel.couldMove(game.currentPlayer)) { panel.mayMove(game.currentPlayer); return; } // (only its notice: it takes no seat here)
+        if (!panel.couldMove(game.currentPlayer)) { panel.mayMove(game.currentPlayer, false); return; } // (only its notice: it takes no seat here)
         const side = game.currentPlayer;
         const legal = m => game.getAllValidMoves().some(v => v.from[0] === m.from[0] && v.from[1] === m.from[1] && v.to[0] === m.to[0] && v.to[1] === m.to[1]);
 
@@ -1387,9 +1414,14 @@
     }
 
     // Writes a game state to the space, with the seats.
+    // Our last write, until it comes back (or 4 s pass, for one that was lost): no move is made on top of it
+    // meanwhile, or its echo would put the board back to before the newer move here for a moment.
+    function syncLocked() { return !!state.syncingId && steadyNow() - (state.syncingSince || 0) < 4000; }
     function saveBoardState(boardState) {
         const stateKey = `checkers_game_${config.instance}`;
-        BS.BanterScene.GetInstance().SetPublicSpaceProps({ [stateKey]: JSON.stringify(panel.stamp(boardState)) });
+        const data = panel.stamp(boardState);
+        state.syncingId = data.writeId; state.syncingSince = steadyNow(); // (see syncLocked)
+        BS.BanterScene.GetInstance().SetPublicSpaceProps({ [stateKey]: JSON.stringify(data) });
     }
 
     function clearSelection() {
@@ -1445,6 +1477,7 @@
                         console.log("Syncing game state from space:", gameState);
                         checkersGame.loadBoardState(gameState);
                         panel.load(gameState);
+                        if (gameState && state.syncingId && (gameState.writeId === state.syncingId || panel.shown(state.syncingId))) state.syncingId = null; // (our last write, or one built on it)
                         syncBoard();
                     } catch (err) {
                         console.error("Error parsing game state:", err);
@@ -1598,7 +1631,7 @@
     // What every game in the world shares for this: where the head and hands are, the invisible screen,
     // and the one drag there can be at a time.
     function moveRig() {
-        if (window.__firerMoveRig2) return window.__firerMoveRig2;
+        if (window.__firerMoveRig3) return window.__firerMoveRig3;
         const scene = BS.BanterScene.GetInstance();
         const PN = BS.PN || BS.PropertyName;
         const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -1635,7 +1668,7 @@
                 else go.transform.localEulerAngles = new BS.Vector3(...euler);
             }
         }
-        const rig = window.__firerMoveRig2 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
+        const rig = window.__firerMoveRig3 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
 
         // --- Where the head and hands are, in the world ---
         // Empty objects on them, whose places Unity reports. The SDK drops attachments when the player
@@ -1649,7 +1682,7 @@
         });
         function dropMarkers() {
             gen++;
-            if (rig.drag && rig.drag.hand) end();
+            if (rig.drag) end(); // any drag, the desktop one too: its timer stops and its screen goes out of sight
             for (const go of markers) { try { go.Destroy(); } catch (e) { } }
             markers = [];
             for (const k of Object.keys(poses)) delete poses[k];
@@ -1745,7 +1778,7 @@
             const x = e && Number(e.clientX);
             const px = e && e.clientX != null && Number.isFinite(x) ? Math.max(0, Math.min(MOVE_BAR.width, x)) : MOVE_BAR.width / 2;
             d.grabOff = [(px - MOVE_BAR.width / 2) * bar.metresPerPx, -bar.dropM, 0];
-            const grab = add(centre, qRotate(facing(centre, head.pos), d.grabOff));
+            const grab = add(centre, d.bar.offset(facing(centre, head.pos), d.grabOff));
             d.hand = rig.vr ? pickHand(grab, d.trigger, d.at) : null;
             if (d.hand) {
                 const h = poses[d.hand];
@@ -1780,8 +1813,9 @@
             // the turn to face the player swings round, so the middle has no steady place: it keeps the last one
             // across and only follows up and down.
             const across = Math.hypot(target[0] - head.pos[0], target[2] - head.pos[2]);
-            if (across <= Math.hypot(d.grabOff[0], d.grabOff[2]) + 0.1) centre = [d.centre[0], target[1] - d.grabOff[1], d.centre[2]];
-            else for (let i = 0; i < 6; i++) centre = sub(target, qRotate(facing(centre, head.pos), d.grabOff));
+            const off = d.bar.offset(facing(d.centre, head.pos), d.grabOff);
+            if (across <= Math.hypot(off[0], off[2]) + 0.1) centre = [d.centre[0], target[1] - off[1], d.centre[2]];
+            else for (let i = 0; i < 6; i++) centre = sub(target, d.bar.offset(facing(centre, head.pos), d.grabOff));
             const jobs = [];
             if (d.failed || Math.hypot(...sub(centre, d.centre)) >= 0.002) {
                 const local = d.bar.toLocal(centre);
@@ -1886,29 +1920,39 @@
         const boardPos = rig.v3(config.boardPosition), boardQ = rig.qEuler(rig.v3(config.boardRotation));
         const boardScale = rig.v3(config.boardScale).map(n => n || 1);
         const drop = (panelHeight + MOVE_BAR.height) / 200 + MOVE_BAR.gap / 100; // a UI is 100 pixels per metre at scale 1
-        const obj = await new BS.GameObject({
-            name: title + '_MoveBar',
-            parent: mover,
-            localPosition: new BS.Vector3(0, -drop, 0),
-            localEulerAngles: new BS.Vector3(0, 0, 0),
-            localScale: new BS.Vector3(1, 1, 1)
-        }).Async();
-        const ui = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(MOVE_BAR.width, MOVE_BAR.height), false));
-        if (typeof ui.SetBackgroundColor === 'function') ui.SetBackgroundColor(new BS.Vector4(0, 0, 0, 0));
-        const rootEl = ui.CreateVisualElement();
-        await rootEl.Async();
-        const clear = { backgroundColor: 'rgba(0, 0, 0, 0)' };
-        // A grey pill. The bar around it is clear, but still there to point at, so it's easy to hit.
-        rootEl.SetStyles({ ...clear, display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%' });
-        if (rootEl.parent && rootEl.parent.SetStyles) rootEl.parent.SetStyles(clear);
-        const grip = ui.CreateVisualElement(rootEl);
-        await grip.Async();
-        grip.SetStyles({ width: '230px', height: '14px', borderRadius: '7px', backgroundColor: MOVE_BAR.idle });
+        let obj = null, rootEl = null, grip = null;
+        try {
+            obj = await new BS.GameObject({
+                name: title + '_MoveBar',
+                parent: mover,
+                localPosition: new BS.Vector3(0, -drop, 0),
+                localEulerAngles: new BS.Vector3(0, 0, 0),
+                localScale: new BS.Vector3(1, 1, 1)
+            }).Async();
+            const ui = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(MOVE_BAR.width, MOVE_BAR.height), false));
+            if (typeof ui.SetBackgroundColor === 'function') ui.SetBackgroundColor(new BS.Vector4(0, 0, 0, 0));
+            rootEl = ui.CreateVisualElement();
+            await rootEl.Async();
+            const clear = { backgroundColor: 'rgba(0, 0, 0, 0)' };
+            // A grey pill. The bar around it is clear, but still there to point at, so it's easy to hit.
+            rootEl.SetStyles({ ...clear, display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%' });
+            if (rootEl.parent && rootEl.parent.SetStyles) rootEl.parent.SetStyles(clear);
+            grip = ui.CreateVisualElement(rootEl);
+            await grip.Async();
+            grip.SetStyles({ width: '230px', height: '14px', borderRadius: '7px', backgroundColor: MOVE_BAR.idle });
+        } catch (err) {
+            // What was made of it goes (its elements first, as for the panel), so a failed bar leaves nothing behind.
+            for (const x of [grip, rootEl, obj]) { if (x) { try { x.Destroy(); } catch (e) { } } }
+            throw err;
+        }
         let hover = false;
         const bar = {
             mover, place,
-            metresPerPx: Math.abs(scale[0] * boardScale[0]) / 100,
-            dropM: drop * Math.abs(scale[1] * boardScale[1]),
+            // In the panel's own metres (its scale only): offset() then turns them and applies the board's scale,
+            // in that order, as Unity shows the panel (it turns before the board's scale is applied).
+            metresPerPx: Math.abs(scale[0]) / 100,
+            dropM: drop * Math.abs(scale[1]),
+            offset: (q, u) => rig.qRotate(boardQ, rig.qRotate(rig.qInv(boardQ), rig.qRotate(q, u)).map((v, i) => v * boardScale[i])),
             toWorld: p => rig.qRotate(boardQ, p.map((v, i) => v * boardScale[i])).map((v, i) => v + boardPos[i]),
             toLocal: p => rig.qRotate(rig.qInv(boardQ), p.map((v, i) => v - boardPos[i])).map((v, i) => v / boardScale[i]),
             // Green while the panel is held, lighter under the pointer, else grey.
@@ -1975,8 +2019,10 @@
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
+            // Names can hold formatting tags (<color=...>): show the plain name
+            const cleanName = n => String(n === undefined || n === null ? '' : n).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim() || 'Player';
             const u = scene.localUser;
-            return u && u.uid !== undefined ? { uid: String(u.uid), name: u.name || 'Player' } : null;
+            return u && u.uid !== undefined ? { uid: String(u.uid), name: cleanName(u.name) } : null;
         };
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
@@ -2472,7 +2518,8 @@
             return !!m && (String(seat.uid) === m.uid || free(side));
         }
 
-        function mayMove(side) {
+        // With takeSeat false it only says no (with its notice): it never takes a seat, and a free one counts as yes.
+        function mayMove(side, takeSeat = true) {
             if (readOnly(true)) return false;
             if (resetPending()) { notice("Resetting..."); return false; }
             if (aiMovePending()) { notice("The AI's move is on its way"); return false; }
@@ -2485,10 +2532,14 @@
             const m = me();
             if (m && String(seat.uid) === m.uid) return true;
             if (m && free(side)) {
+                if (!takeSeat) return true;
                 const label = (opts.sides.find(s => s.id === side) || {}).label || side;
                 notice(`${label} was ${present(seat.uid) ? 'idle' : 'empty'} - seat taken`);
                 const seats = { ...P.seats, [side]: { uid: m.uid, name: m.name } };
                 for (const s of opts.sides) if (s.id !== side && seats[s.id] && String(seats[s.id].uid) === m.uid) seats[s.id] = null;
+                // Both sides it changed are the move's seat changes (as writeSeats marks them), so a seat it frees counts as
+                // freed even where it matches the saved seats: an older claim of ours still on its way can't show us there too.
+                P.edited = [...new Set([...(P.edited || []), ...opts.sides.filter(s => !sameSeat(seats[s.id], P.seats[s.id])).map(s => s.id)])];
                 P.seats = seats; // the move that follows writes them
                 return true;
             }
@@ -2522,6 +2573,8 @@
             }
         }
         function clickReset() {
+            // One reset at a time: a double press sends one (also on boards that reset before the write comes back).
+            if (resetPending() || (P.sent.length && P.sent[P.sent.length - 1].kind === 'reset')) return notice(opts.optimistic ? "Game reset" : "Resetting...");
             if (!mayReset()) return;
             P.nextKind = 'reset';
             opts.reset();
@@ -2754,8 +2807,19 @@
 
                 P.ui = { obj, status, seatBtns, mute, ai: aiBtn, notice: noticeLabel };
                 update();
-                try { P.bar = await addMoveBar({ title: opts.title, mover, place: P.place, scale: mul.map(n => base * n), panelHeight: 270 }); }
-                catch (e) { console.warn(opts.title + ": could not add the bar that moves the panel", e); }
+                // The panel works without its bar, so a bar that fails is tried again on its own (a few times, while
+                // this panel is still up) rather than failing the panel.
+                const addBar = async tries => {
+                    try {
+                        const bar = await addMoveBar({ title: opts.title, mover, place: P.place, scale: mul.map(n => base * n), panelHeight: 270 });
+                        if (!P.ui || P.ui.obj !== obj) { bar.remove(); return; } // the panel was deleted meanwhile
+                        P.bar = bar;
+                    } catch (e) {
+                        console.warn(opts.title + ": could not add the bar that moves the panel", e);
+                        if (tries > 1) setTimeout(() => { if (P.ui && P.ui.obj === obj && !P.bar) addBar(tries - 1); }, 10000);
+                    }
+                };
+                await addBar(3);
             })().catch(e => console.warn(opts.title + ": could not build the panel", e)).finally(() => {
                 P.building = null;
             });

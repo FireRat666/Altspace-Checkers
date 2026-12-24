@@ -1593,7 +1593,7 @@
     // What every game in the world shares for this: where the head and hands are, the invisible screen,
     // and the one drag there can be at a time.
     function moveRig() {
-        if (window.__firerMoveRig1) return window.__firerMoveRig1;
+        if (window.__firerMoveRig2) return window.__firerMoveRig2;
         const scene = BS.BanterScene.GetInstance();
         const PN = BS.PN || BS.PropertyName;
         const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -1630,7 +1630,7 @@
                 else go.transform.localEulerAngles = new BS.Vector3(...euler);
             }
         }
-        const rig = window.__firerMoveRig1 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
+        const rig = window.__firerMoveRig2 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
 
         // --- Where the head and hands are, in the world ---
         // Empty objects on them, whose places Unity reports. The SDK drops attachments when the player
@@ -1771,7 +1771,12 @@
             // Where the panel's middle goes so that the clicked point is at `target`, once it has turned to
             // face the player from there.
             let centre = d.centre;
-            for (let i = 0; i < 6; i++) centre = sub(target, qRotate(facing(centre, head.pos), d.grabOff));
+            // Right above or below the head (about the grab point's distance from the panel's middle, or nearer)
+            // the turn to face the player swings round, so the middle has no steady place: it keeps the last one
+            // across and only follows up and down.
+            const across = Math.hypot(target[0] - head.pos[0], target[2] - head.pos[2]);
+            if (across <= Math.hypot(d.grabOff[0], d.grabOff[2]) + 0.1) centre = [d.centre[0], target[1] - d.grabOff[1], d.centre[2]];
+            else for (let i = 0; i < 6; i++) centre = sub(target, qRotate(facing(centre, head.pos), d.grabOff));
             const jobs = [];
             if (d.failed || Math.hypot(...sub(centre, d.centre)) >= 0.002) {
                 const local = d.bar.toLocal(centre);

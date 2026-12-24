@@ -11,6 +11,7 @@ To try it, open <https://checkers.firer.at> in Altspace or Banter.
 - Forced jumps, multi-jumps and kings
 - A floating panel showing whose turn it is, with seats, Reset and Mute
 - Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)
+- VS AI button: puts a computer player (Easy, Medium or Hard) in a free seat. Press it again for the next level, and once more after Hard to take the AI out. In a game under way only its seated players can change it (or anyone, when no person is seated)
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - Several independent boards in one world
 - Built-in pieces or GLB models

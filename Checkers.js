@@ -552,6 +552,7 @@
             root: () => state.boardRoot,
             buildBoard,
             clearBoard: () => {
+                drawGen++; // a draw still running stops (see renderBoard)
                 state.boardRoot = state.piecesRoot = state.selectedSquare = null;
                 state.tiles = {};
                 state.pieces = {};
@@ -803,6 +804,9 @@
     // and redraw once more if a new one was requested mid-run.
     let redrawing = null;
     let redrawAgain = false;
+    // Counts board deletions: a draw still running when the player walked away stops, and deletes what it
+    // made, instead of working on the cleared board (or making a new pieces container with no board).
+    let drawGen = 0;
     function syncBoard() {
         soundForState();
         redrawAgain = true;
@@ -824,12 +828,17 @@
 
     async function renderBoard() {
         console.log("Syncing board...");
+        const gen = drawGen;
+        if (!state.boardRoot) return;
 
         if (!state.piecesRoot) {
-            state.piecesRoot = await new BS.GameObject("PiecesContainer").Async();
+            const root = await new BS.GameObject("PiecesContainer").Async();
+            if (gen !== drawGen) { try { root.Destroy(); } catch (e) { } return; }
+            state.piecesRoot = root;
             await state.piecesRoot.SetParent(state.boardRoot, false);
             let trans = await state.piecesRoot.AddComponent(new BS.Transform());
             trans.localPosition = new BS.Vector3(0, 0, 0);
+            if (gen !== drawGen) return;
         }
 
         const gameState = checkersGame.getBoardState();
@@ -871,12 +880,14 @@
         for (const [squareId, pieceChar] of Object.entries(targetPieces)) {
             creationPromises.push((async () => {
                 const piece = await createPiece(pieceChar, squareId, state.piecesRoot);
+                if (piece && gen !== drawGen) { try { piece.Destroy(); } catch (e) { } return; }
                 if (piece) {
                     newPieces[squareId] = piece;
                 }
             })());
         }
         await Promise.all(creationPromises);
+        if (gen !== drawGen) return; // (the board was deleted meanwhile: its pieces went with it)
 
         state.pieces = newPieces;
         console.log("Board sync complete - optimized update.");
@@ -2775,6 +2786,8 @@
                 P.culled = false;
                 await opts.redraw();
                 await build();
+                // (a panel that failed to build counts as a failed build: deleted and tried again)
+                if (!config.hideUI && !P.ui) throw new Error("the panel wasn't built");
             } catch (e) {
                 retryAt = steadyNow() + 10000;
                 await deleteGame(); // whatever was built of it

@@ -258,7 +258,7 @@
 <tr><td><code>boardRotation</code></td><td><code>rotation</code>, <code>board-rotation</code></td><td><code>0 0 0</code></td><td>Board rotation in degrees (x y z).</td></tr>
 <tr><td><code>boardScale</code></td><td><code>scale</code>, <code>board-scale</code></td><td><code>1</code></td><td>Board scale: one number, or x y z.</td></tr>
 <tr><td><code>hideUI</code></td><td><code>hide-ui</code></td><td><code>false</code></td><td><code>true</code> hides the UI panel (turn, seats, Reset, Mute).</td></tr>
-<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code></td><td><code>0 0 0</code></td><td>Position of the UI panel, relative to the board. <code>0 0 0</code> puts it just above the board. The panel turns to face each player.</td></tr>
+<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code></td><td><code>0 0 0</code></td><td>Position of the UI panel, relative to the board. <code>0 0 0</code> puts it just above the board. The panel turns to face each player. Each player can move their own copy with the bar under it.</td></tr>
 <tr><td><code>scoreboardRotation</code></td><td><code>scoreboard-rotation</code></td><td><code>0 0 0</code></td><td>UI panel rotation.</td></tr>
 <tr><td><code>scoreboardScale</code></td><td><code>scoreboard-scale</code></td><td><code>1</code></td><td>UI panel size: <code>1</code> is normal, <code>2</code> twice as big. It also grows with the board's <code>scale</code>.</td></tr>
 <tr><td><code>turnCooldown</code></td><td><code>turn-cooldown</code></td><td><code>5</code></td><td>Seconds after a move before the same person can move for the other side, so a double click or an eager player can't take the opponent's turn. Playing both sides alone still works after the wait. <code>0</code> turns it off.</td></tr>
@@ -287,6 +287,7 @@
           <li>Forced jumps, multi-jumps and kings</li>
           <li>A floating panel showing whose turn it is, with seats, Reset and Mute</li>
           <li>An <strong>(i)</strong> button on the panel: who made the game, this guide, and a Donate button</li>
+          <li>A bar under the panel moves it: click the bar, take the panel where you want it, and click again to put it down. On desktop the scroll wheel brings it closer or sends it further. Each player moves only their own copy, until they reload the world</li>
           <li>Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)</li>
           <li>Switches itself off when you are far away, so it costs nothing elsewhere in the world</li>
           <li>Several independent boards in one world</li>

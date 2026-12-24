@@ -899,8 +899,9 @@
             await new Promise(resolve => setTimeout(resolve, 200));
         }
         const spaceState = scene.spaceState;
-        if (spaceState.protected && spaceState.protected[key]) return spaceState.protected[key];
+        // The same order as the change listener (public first: the games write there).
         if (spaceState.public && spaceState.public[key]) return spaceState.public[key];
+        if (spaceState.protected && spaceState.protected[key]) return spaceState.protected[key];
         return null;
     }
 
@@ -1287,9 +1288,12 @@
     function handleSquareClick(squareId) {
         const game = checkersGame;
         if (game.winner) return; // Game is over, do nothing
-        if (!panel.mayMove(game.currentPlayer)) return;
-        if (turnOnCooldown(game.currentPlayer)) return;
+        if (turnOnCooldown(game.currentPlayer)) return; // (first: mayMove may take an idle seat, which only the move should write)
+        // Picking a piece only checks; the seat is taken (mayMove) by the move itself, so a click that
+        // makes no move doesn't leave this player seated here alone.
+        if (!panel.couldMove(game.currentPlayer)) { panel.mayMove(game.currentPlayer); return; } // (only its notice: it takes no seat here)
         const side = game.currentPlayer;
+        const legal = m => game.getAllValidMoves().some(v => v.from[0] === m.from[0] && v.from[1] === m.from[1] && v.to[0] === m.to[0] && v.to[1] === m.to[1]);
 
         const [row, col] = squareToRowCol(squareId);
 
@@ -1302,7 +1306,7 @@
                 type: 'jump'
             };
 
-            if (game.makeMove(move)) {
+            if (legal(move) && panel.mayMove(side) && game.makeMove(move)) {
                 const boardState = stampMove(game.getBoardState(), side);
                 saveBoardState(boardState);
                 syncBoard();
@@ -1364,6 +1368,7 @@
         };
 
         console.log("Attempting move:", move, "Current player:", game.currentPlayer);
+        if (legal(move) && !panel.mayMove(side)) { clearSelection(); return; }
         if (game.makeMove(move)) {
             console.log("Move successful!");
             const boardState = stampMove(game.getBoardState(), side);

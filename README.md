@@ -11,10 +11,12 @@ To try it, open <https://checkers.firer.at> in Altspace or Banter.
 - Forced jumps, multi-jumps and kings
 - A floating panel showing whose turn it is, with seats, Reset and Mute
 - Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)
+- VS AI button: puts a computer player (Easy, Medium or Hard) in a free seat. Press it again for the next level, and once more after Hard to take the AI out. In a game under way only its seated players can change it (or anyone, when no person is seated)
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - Several independent boards in one world
 - Built-in pieces or GLB models
 - An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
+- A bar under the panel moves it: click the bar, take the panel where you want it, and click again to put it down. On desktop the scroll wheel brings it closer or sends it further. Each player moves only their own copy, until they reload the world
 
 ## Add it to an Altspace world (snippet)
 
@@ -80,7 +82,7 @@ Settings can also go in the URL, as in older setups: `https://checkers.firer.at/
 | `boardRotation` | `rotation`, `board-rotation` | `0 0 0` | Board rotation in degrees (x y z). |
 | `boardScale` | `scale`, `board-scale` | `1` | Board scale: one number, or x y z. |
 | `hideUI` | `hide-ui` | `false` | `true` hides the UI panel (turn, seats, Reset, Mute). |
-| `scoreboardPosition` | `scoreboard-position` | `0 0 0` | Position of the UI panel, relative to the board. `0 0 0` puts it just above the board. The panel turns to face each player. |
+| `scoreboardPosition` | `scoreboard-position` | `0 0 0` | Position of the UI panel, relative to the board. `0 0 0` puts it just above the board. The panel turns to face each player. Each player can move their own copy with the bar under it. |
 | `scoreboardRotation` | `scoreboard-rotation` | `0 0 0` | UI panel rotation. |
 | `scoreboardScale` | `scoreboard-scale` | `1` | UI panel size: `1` is normal, `2` twice as big. It also grows with the board's `scale`. |
 | `turnCooldown` | `turn-cooldown` | `5` | Seconds after a move before the same person can move for the other side, so a double click or an eager player can't take the opponent's turn. Playing both sides alone still works after the wait. `0` turns it off. |
